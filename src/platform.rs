@@ -380,7 +380,7 @@ pub fn autostart_set(enable: bool) {
              Icon=clearwave\n\
              Terminal=false\n\
              Categories=AudioVideo;Audio;\n\
-             StartupWMClass=ClearWave\n\
+             StartupWMClass=io.github.clearwave.ClearWave\n\
              X-GNOME-Autostart-enabled=true\n"
         );
         let _ = std::fs::write(path, desktop);
@@ -392,9 +392,28 @@ pub fn autostart_set(enable: bool) {
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn autostart_set(_enable: bool) {}
 
-// ── Single Instance Guard ───────────────────────────────────────────────────
+// ── Single Instance Guard & Wake-Up IPC ─────────────────────────────────────
 
-/// Prevents launching duplicate instances of ClearWave.
+#[cfg(windows)]
+const SHOW_EVENT_NAME: &str = "Local\\ClearWaveAppShowWindowEvent";
+
+#[cfg(target_os = "linux")]
+fn linux_runtime_dir() -> PathBuf {
+    std::env::var("XDG_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_dir())
+        .unwrap_or_else(std::env::temp_dir)
+}
+
+#[cfg(target_os = "linux")]
+fn linux_ipc_socket_path() -> PathBuf {
+    let uid = unsafe { libc::geteuid() };
+    linux_runtime_dir().join(format!("clearwave-{uid}.sock"))
+}
+
+/// Prevents launching duplicate instances of ClearWave and wakes the existing window if hidden.
 #[cfg(windows)]
 pub struct SingleInstance {
     handle: windows_sys::Win32::Foundation::HANDLE,
@@ -404,7 +423,9 @@ pub struct SingleInstance {
 impl SingleInstance {
     pub fn acquire() -> Option<Self> {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
-        use windows_sys::Win32::System::Threading::CreateMutexW;
+        use windows_sys::Win32::System::Threading::{
+            CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
+        };
         let name = to_wide("Global\\ClearWaveAppSingleInstanceMutex");
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
@@ -413,6 +434,13 @@ impl SingleInstance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
+                // Signal the already-running instance to show & focus its window
+                let ev_name = to_wide(SHOW_EVENT_NAME);
+                let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
+                if !ev.is_null() {
+                    SetEvent(ev);
+                    CloseHandle(ev);
+                }
                 return None;
             }
             Some(Self { handle: h })
@@ -430,26 +458,51 @@ impl Drop for SingleInstance {
     }
 }
 
+#[cfg(windows)]
+pub fn spawn_show_listener(on_show: impl Fn() + Send + 'static) {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0};
+    use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject, INFINITE};
+
+    let _ = std::thread::Builder::new()
+        .name("clearwave-ipc".to_string())
+        .spawn(move || {
+            let ev_name = to_wide(SHOW_EVENT_NAME);
+            let ev = unsafe { CreateEventW(std::ptr::null(), 0, 0, ev_name.as_ptr()) };
+            if ev.is_null() {
+                return;
+            }
+            loop {
+                let res = unsafe { WaitForSingleObject(ev, INFINITE) };
+                if res == WAIT_OBJECT_0 {
+                    on_show();
+                } else {
+                    break;
+                }
+            }
+            unsafe {
+                CloseHandle(ev);
+            }
+        });
+}
+
 #[cfg(target_os = "linux")]
 pub struct SingleInstance {
     _file: std::fs::File,
+    sock_path: PathBuf,
 }
 
 #[cfg(target_os = "linux")]
 impl SingleInstance {
     pub fn acquire() -> Option<Self> {
         use std::fs::OpenOptions;
+        use std::io::Write;
         use std::os::unix::io::AsRawFd;
+        use std::os::unix::net::UnixStream;
 
-        let lock_dir = std::env::var("XDG_RUNTIME_DIR")
-            .ok()
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .filter(|p| p.is_dir())
-            .unwrap_or_else(std::env::temp_dir);
-
+        let lock_dir = linux_runtime_dir();
         let uid = unsafe { libc::geteuid() };
         let lock_path = lock_dir.join(format!("clearwave-{uid}.lock"));
+        let sock_path = linux_ipc_socket_path();
 
         let file = OpenOptions::new()
             .create(true)
@@ -460,10 +513,45 @@ impl SingleInstance {
 
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
+            // Wake the running instance if it is minimized to tray
+            if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+                let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
+                let _ = stream.write_all(b"SHOW\n");
+            }
             return None;
         }
-        Some(Self { _file: file })
+        Some(Self {
+            _file: file,
+            sock_path,
+        })
     }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for SingleInstance {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.sock_path);
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub fn spawn_show_listener(on_show: impl Fn() + Send + 'static) {
+    use std::os::unix::net::UnixListener;
+
+    let sock_path = linux_ipc_socket_path();
+    let _ = std::fs::remove_file(&sock_path);
+    let Ok(listener) = UnixListener::bind(&sock_path) else {
+        return;
+    };
+    let _ = std::thread::Builder::new()
+        .name("clearwave-ipc".to_string())
+        .spawn(move || {
+            for conn in listener.incoming() {
+                if conn.is_ok() {
+                    on_show();
+                }
+            }
+        });
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
@@ -475,3 +563,6 @@ impl SingleInstance {
         Some(Self)
     }
 }
+
+#[cfg(not(any(windows, target_os = "linux")))]
+pub fn spawn_show_listener(_on_show: impl Fn() + Send + 'static) {}

@@ -18,6 +18,12 @@ pub struct HotkeyController {
     manager: Option<GlobalHotKeyManager>,
     hk_mute: Option<HotKey>,
     hk_denoise: Option<HotKey>,
+    #[cfg(target_os = "linux")]
+    wayland_portal_started: bool,
+    #[cfg(target_os = "linux")]
+    tx: Sender<HotkeyAction>,
+    #[cfg(target_os = "linux")]
+    ctx: egui::Context,
 }
 
 impl HotkeyController {
@@ -26,32 +32,20 @@ impl HotkeyController {
 
         #[cfg(target_os = "linux")]
         if crate::platform::is_wayland() {
-            // Try native Wayland XDG Desktop Portal GlobalShortcuts first
-            let tx_portal = tx.clone();
-            let ctx_portal = ctx.clone();
-            let flag_portal = Arc::clone(&enabled_flag);
-            std::thread::Builder::new()
-                .name("clearwave-wayland-hotkeys".to_string())
-                .spawn(move || {
-                    if let Err(err) = run_wayland_portal_hotkeys(flag_portal, tx_portal, ctx_portal)
-                    {
-                        logger::info(
-                            "HOTKEY",
-                            format!(
-                                "Wayland GlobalShortcuts portal unavailable ({err}); \
-                                 global shortcuts require a portal-capable compositor (KDE Plasma 6 / GNOME / Hyprland)"
-                            ),
-                        );
-                    }
-                })
-                .ok();
-
-            return Self {
+            let mut ctrl = Self {
                 enabled: enabled_flag,
                 manager: None,
                 hk_mute: None,
                 hk_denoise: None,
+                wayland_portal_started: false,
+                tx,
+                ctx,
             };
+            // Only prompt/bind Wayland GlobalShortcuts portal if the user enabled hotkeys
+            if enabled {
+                ctrl.start_wayland_portal();
+            }
+            return ctrl;
         }
 
         // Windows & Linux X11 global hotkeys via `global-hotkey`
@@ -65,6 +59,11 @@ impl HotkeyController {
             Code::KeyN,
         ));
 
+        #[cfg(target_os = "linux")]
+        let tx_clone = tx.clone();
+        #[cfg(target_os = "linux")]
+        let ctx_clone = ctx.clone();
+
         if let Some(mgr) = &manager {
             if enabled {
                 if let Some(hk) = hk_mute {
@@ -77,7 +76,7 @@ impl HotkeyController {
             let mute_id = hk_mute.map(|h| h.id());
             let dn_id = hk_denoise.map(|h| h.id());
             let flag_bg = Arc::clone(&enabled_flag);
-            std::thread::Builder::new()
+            let _ = std::thread::Builder::new()
                 .name("clearwave-hotkeys".to_string())
                 .spawn(move || loop {
                     if let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
@@ -92,9 +91,11 @@ impl HotkeyController {
                         }
                     }
                     std::thread::sleep(Duration::from_millis(25));
-                })
-                .ok();
-            logger::info("HOTKEY", "Global hotkeys initialized (Ctrl+Shift+M / Ctrl+Shift+N)");
+                });
+            logger::info(
+                "HOTKEY",
+                "Global hotkeys initialized (Ctrl+Shift+M / Ctrl+Shift+N)",
+            );
         } else {
             logger::warn("HOTKEY", "Global hotkey manager unavailable");
         }
@@ -104,11 +105,46 @@ impl HotkeyController {
             manager,
             hk_mute,
             hk_denoise,
+            #[cfg(target_os = "linux")]
+            wayland_portal_started: false,
+            #[cfg(target_os = "linux")]
+            tx: tx_clone,
+            #[cfg(target_os = "linux")]
+            ctx: ctx_clone,
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    fn start_wayland_portal(&mut self) {
+        if self.wayland_portal_started {
+            return;
+        }
+        self.wayland_portal_started = true;
+        let tx_portal = self.tx.clone();
+        let ctx_portal = self.ctx.clone();
+        let flag_portal = Arc::clone(&self.enabled);
+        let _ = std::thread::Builder::new()
+            .name("clearwave-wayland-hotkeys".to_string())
+            .spawn(move || {
+                if let Err(err) = run_wayland_portal_hotkeys(flag_portal, tx_portal, ctx_portal) {
+                    logger::info(
+                        "HOTKEY",
+                        format!(
+                            "Wayland GlobalShortcuts portal unavailable ({err}); \
+                             global shortcuts require a portal-capable compositor (KDE Plasma 6 / GNOME / Hyprland)"
+                        ),
+                    );
+                }
+            });
     }
 
     pub fn set_enabled(&mut self, enable: bool) {
         self.enabled.store(enable, Ordering::Relaxed);
+        #[cfg(target_os = "linux")]
+        if crate::platform::is_wayland() && enable && !self.wayland_portal_started {
+            self.start_wayland_portal();
+            return;
+        }
         if let Some(mgr) = &self.manager {
             if enable {
                 if let Some(hk) = self.hk_mute {

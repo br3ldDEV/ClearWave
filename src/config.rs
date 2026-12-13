@@ -1,3 +1,4 @@
+use crate::theme::UiCustomization;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
@@ -73,6 +74,10 @@ pub struct AppConfig {
     pub monitor_gain: f32,
     pub mute_beep: bool,
     pub hotkeys_enabled: bool,
+    pub close_to_tray: bool,
+    pub auto_check_updates: bool,
+    pub dismissed_update_version: String,
+    pub ui: UiCustomization,
 }
 
 impl Default for AppConfig {
@@ -97,6 +102,10 @@ impl Default for AppConfig {
             monitor_gain: 1.0,
             mute_beep: true,
             hotkeys_enabled: true,
+            close_to_tray: false,
+            auto_check_updates: true,
+            dismissed_update_version: String::new(),
+            ui: UiCustomization::default(),
         }
     }
 }
@@ -175,5 +184,30 @@ impl AppConfig {
         if let Ok(text) = serde_json::to_string_pretty(self) {
             let _ = std::fs::write(path, text);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::theme::{AccentPreset, ThemePreset, VisualizerStyle};
+
+    #[test]
+    fn loads_v1_0_0_config_without_new_fields() {
+        let legacy_json = r#"{
+            "lang": "en",
+            "mic": "USB Mic",
+            "denoise": true,
+            "denoiser": "rn_noise"
+        }"#;
+        let cfg: AppConfig = serde_json::from_str(legacy_json).expect("v1.0.0 config must parse");
+        assert_eq!(cfg.lang, Lang::En);
+        assert_eq!(cfg.mic, "USB Mic");
+        assert_eq!(cfg.denoiser, DenoiserKind::RnNoise);
+        assert!(!cfg.close_to_tray);
+        assert!(cfg.auto_check_updates);
+        assert_eq!(cfg.ui.theme, ThemePreset::DiscordDark);
+        assert_eq!(cfg.ui.accent, AccentPreset::ThemeDefault);
+        assert_eq!(cfg.ui.visualizer, VisualizerStyle::Bars);
     }
 }

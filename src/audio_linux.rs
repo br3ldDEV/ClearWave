@@ -36,6 +36,7 @@ struct DeviceCatalog {
 struct VirtualMicState {
     sink_module_id: Option<u32>,
     source_module_id: Option<u32>,
+    owned: bool,
 }
 
 static CATALOG: OnceLock<Mutex<DeviceCatalog>> = OnceLock::new();
@@ -319,6 +320,9 @@ pub fn ensure_virtual_device() -> Result<(), String> {
                 "AUDIO",
                 format!("Virtual microphone '{VIRTUAL_MIC_DISPLAY}' already active"),
             );
+            if let Ok(mut st) = vmic_state().lock() {
+                st.owned = true;
+            }
             if let Ok(mut c) = catalog().lock() {
                 *c = snap;
             }
@@ -386,6 +390,7 @@ pub fn ensure_virtual_device() -> Result<(), String> {
         if let Ok(mut st) = vmic_state().lock() {
             st.sink_module_id = sink_mod_id;
             st.source_module_id = src_mod_id;
+            st.owned = true;
         }
         logger::info(
             "AUDIO",
@@ -419,11 +424,15 @@ pub fn init_platform_audio() {
 
 /// Unloads virtual microphone modules created by this ClearWave session on clean exit.
 pub fn cleanup_platform_audio() {
-    let (sink_id, src_id) = match vmic_state().lock() {
-        Ok(mut st) => (st.sink_module_id.take(), st.source_module_id.take()),
-        Err(_) => (None, None),
+    let (sink_id, src_id, owned) = match vmic_state().lock() {
+        Ok(mut st) => {
+            let owned = st.owned;
+            st.owned = false;
+            (st.sink_module_id.take(), st.source_module_id.take(), owned)
+        }
+        Err(_) => (None, None, false),
     };
-    if sink_id.is_none() && src_id.is_none() {
+    if sink_id.is_none() && src_id.is_none() && !owned {
         return;
     }
     let _ = with_pulse_context(|mainloop, ctx| {
@@ -436,6 +445,10 @@ pub fn cleanup_platform_audio() {
             let mut intr = ctx.introspect();
             let op = intr.unload_module(id, |_| {});
             wait_op(mainloop, &op, Duration::from_secs(1));
+        }
+        if sink_id.is_none() || src_id.is_none() {
+            // Also clean up reused modules from an earlier crashed run
+            unload_stale_modules(mainloop, ctx);
         }
         logger::info("AUDIO", "Unloaded ClearWave virtual microphone modules");
         Ok(())
@@ -500,6 +513,10 @@ pub fn default_output_name() -> Option<String> {
         .map(|(label, _)| label.clone())
 }
 
+pub fn is_virtual_device_name(name: &str) -> bool {
+    name == VIRTUAL_MIC_DISPLAY || name == VIRTUAL_SINK_NAME
+}
+
 pub fn has_virtual_cable(outputs: &[String]) -> bool {
     if catalog()
         .lock()
@@ -551,45 +568,67 @@ fn resolve_output_pa_name(display: &str) -> Option<String> {
 
 // ── Streaming Handles ───────────────────────────────────────────────────────
 
+struct DoneGuard(Arc<AtomicBool>);
+impl Drop for DoneGuard {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Release);
+    }
+}
+
+fn join_bounded(done: &AtomicBool, handle: Option<JoinHandle<()>>, timeout: Duration) {
+    let Some(h) = handle else {
+        return;
+    };
+    let deadline = Instant::now() + timeout;
+    while !done.load(Ordering::Acquire) {
+        if Instant::now() >= deadline {
+            logger::warn(
+                "AUDIO",
+                "PulseAudio stream thread did not exit in time; detaching to avoid UI hang",
+            );
+            return;
+        }
+        thread::sleep(Duration::from_millis(8));
+    }
+    let _ = h.join();
+}
+
 pub struct InputHandle {
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for InputHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+        join_bounded(&self.done, self.thread.take(), Duration::from_millis(450));
     }
 }
 
 pub struct OutputHandle {
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for OutputHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+        join_bounded(&self.done, self.thread.take(), Duration::from_millis(450));
     }
 }
 
 pub struct PlaybackHandle {
     stop: Arc<AtomicBool>,
+    done: Arc<AtomicBool>,
     thread: Option<JoinHandle<()>>,
 }
 
 impl Drop for PlaybackHandle {
     fn drop(&mut self) {
         self.stop.store(true, Ordering::SeqCst);
-        if let Some(h) = self.thread.take() {
-            let _ = h.join();
-        }
+        join_bounded(&self.done, self.thread.take(), Duration::from_millis(450));
     }
 }
 
@@ -601,12 +640,15 @@ pub fn open_input_stream(
     let pa_dev = resolve_input_pa_name(mic_name);
     let display = mic_name.to_string();
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let done_bg = Arc::clone(&done);
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
     let handle = thread::Builder::new()
         .name("clearwave-pa-in".to_string())
         .spawn(move || {
+            let _done_guard = DoneGuard(done_bg);
             let spec = Spec {
                 format: Format::FLOAT32NE,
                 channels: 1,
@@ -672,6 +714,7 @@ pub fn open_input_stream(
             Ok((
                 InputHandle {
                     stop,
+                    done,
                     thread: Some(handle),
                 },
                 SR,
@@ -704,7 +747,9 @@ pub fn open_output_sink(
     let (prod, mut cons) = rb.split();
 
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let done_bg = Arc::clone(&done);
     let desc_owned = stream_desc.to_string();
     let display = name.to_string();
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
@@ -712,6 +757,7 @@ pub fn open_output_sink(
     let handle = thread::Builder::new()
         .name("clearwave-pa-out".to_string())
         .spawn(move || {
+            let _done_guard = DoneGuard(done_bg);
             let spec = Spec {
                 format: Format::FLOAT32NE,
                 channels: 1,
@@ -796,6 +842,7 @@ pub fn open_output_sink(
             Ok((
                 OutputHandle {
                     stop,
+                    done,
                     thread: Some(handle),
                 },
                 prod,
@@ -822,7 +869,9 @@ pub fn open_playback_stream(
 ) -> Option<PlaybackHandle> {
     let pa_dev = resolve_output_pa_name(mon_name);
     let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);
+    let done_bg = Arc::clone(&done);
 
     play_active.store(true, Ordering::SeqCst);
     let active_bg = Arc::clone(&play_active);
@@ -830,6 +879,7 @@ pub fn open_playback_stream(
     let handle = thread::Builder::new()
         .name("clearwave-pa-play".to_string())
         .spawn(move || {
+            let _done_guard = DoneGuard(done_bg);
             let spec = Spec {
                 format: Format::FLOAT32NE,
                 channels: 1,
@@ -872,6 +922,7 @@ pub fn open_playback_stream(
 
     Some(PlaybackHandle {
         stop,
+        done,
         thread: Some(handle),
     })
 }

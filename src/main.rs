@@ -9,7 +9,9 @@ mod i18n;
 mod icon;
 mod logger;
 mod platform;
+mod theme;
 mod tray;
+mod updater;
 
 use app::ClearWaveApp;
 use eframe::egui;
@@ -33,12 +35,13 @@ fn main() -> eframe::Result<()> {
         }
     }
 
-    // Prevent launching duplicate instances
+    // Prevent launching duplicate instances (signals existing instance to show its window)
     let _single = match platform::SingleInstance::acquire() {
         Some(guard) => guard,
         None => return Ok(()),
     };
 
+    updater::cleanup_old_binaries();
     platform::install_signal_handlers();
     logger::init();
     logger::info(
@@ -68,7 +71,7 @@ fn main() -> eframe::Result<()> {
         viewport: egui::ViewportBuilder::default()
             .with_title("ClearWave")
             .with_app_id("io.github.clearwave.ClearWave")
-            .with_inner_size([440.0, 620.0])
+            .with_inner_size([440.0, 640.0])
             .with_min_inner_size([400.0, 520.0])
             .with_icon(Arc::new(icon_data)),
         ..Default::default()
@@ -81,5 +84,6 @@ fn main() -> eframe::Result<()> {
     );
 
     audio::cleanup_platform_audio();
+    logger::flush();
     res
 }

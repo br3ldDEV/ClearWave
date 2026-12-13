@@ -51,8 +51,13 @@ impl LogEntry {
     }
 }
 
+enum LogMsg {
+    Entry(LogEntry),
+    Flush(mpsc::SyncSender<()>),
+}
+
 struct Logger {
-    tx: Sender<LogEntry>,
+    tx: Sender<LogMsg>,
     entries: Arc<Mutex<VecDeque<LogEntry>>>,
     debug_enabled: Arc<AtomicBool>,
     logs_dir: PathBuf,
@@ -81,7 +86,7 @@ pub fn init() {
     let dir = compute_logs_dir();
     let _ = fs::create_dir_all(&dir);
 
-    let (tx, rx) = mpsc::channel::<LogEntry>();
+    let (tx, rx) = mpsc::channel::<LogMsg>();
     let entries = Arc::new(Mutex::new(VecDeque::with_capacity(MAX_MEM_ENTRIES)));
     let debug_enabled = Arc::new(AtomicBool::new(false));
 
@@ -91,12 +96,19 @@ pub fn init() {
     std::thread::spawn(move || {
         let log_file = dir_bg.join("clearwave.log");
         let mut pending = Vec::<LogEntry>::with_capacity(64);
+        let mut flush_waiters = Vec::<mpsc::SyncSender<()>>::new();
         loop {
             match rx.recv_timeout(Duration::from_millis(180)) {
                 Ok(first) => {
-                    pending.push(first);
+                    match first {
+                        LogMsg::Entry(e) => pending.push(e),
+                        LogMsg::Flush(ack) => flush_waiters.push(ack),
+                    }
                     while let Ok(more) = rx.try_recv() {
-                        pending.push(more);
+                        match more {
+                            LogMsg::Entry(e) => pending.push(e),
+                            LogMsg::Flush(ack) => flush_waiters.push(ack),
+                        }
                         if pending.len() >= 128 {
                             break;
                         }
@@ -106,32 +118,34 @@ pub fn init() {
                 Err(mpsc::RecvTimeoutError::Disconnected) => break,
             }
 
-            if pending.is_empty() {
-                continue;
-            }
-
-            // Append to in-memory ring buffer for UI viewer
-            if let Ok(mut mem) = entries_bg.lock() {
-                for e in &pending {
-                    if mem.len() >= MAX_MEM_ENTRIES {
-                        mem.pop_front();
+            if !pending.is_empty() {
+                // Append to in-memory ring buffer for UI viewer
+                if let Ok(mut mem) = entries_bg.lock() {
+                    for e in &pending {
+                        if mem.len() >= MAX_MEM_ENTRIES {
+                            mem.pop_front();
+                        }
+                        mem.push_back(e.clone());
                     }
-                    mem.push_back(e.clone());
                 }
+
+                // Rotate log file if it exceeds size threshold
+                rotate_if_needed(&log_file);
+
+                // Batch write to disk
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file) {
+                    for e in &pending {
+                        let _ = writeln!(f, "{}", e.format_line());
+                    }
+                    let _ = f.flush();
+                }
+
+                pending.clear();
             }
 
-            // Rotate log file if it exceeds size threshold
-            rotate_if_needed(&log_file);
-
-            // Batch write to disk
-            if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(&log_file) {
-                for e in &pending {
-                    let _ = writeln!(f, "{}", e.format_line());
-                }
-                let _ = f.flush();
+            for ack in flush_waiters.drain(..) {
+                let _ = ack.send(());
             }
-
-            pending.clear();
         }
     });
 
@@ -229,7 +243,18 @@ pub fn log(level: LogLevel, tag: &'static str, message: impl Into<String>) {
         tag,
         message: message.into(),
     };
-    let _ = l.tx.send(entry);
+    let _ = l.tx.send(LogMsg::Entry(entry));
+}
+
+/// Blocks briefly until all queued log entries have been flushed to disk.
+pub fn flush() {
+    let Some(l) = LOGGER.get() else {
+        return;
+    };
+    let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+    if l.tx.send(LogMsg::Flush(ack_tx)).is_ok() {
+        let _ = ack_rx.recv_timeout(Duration::from_millis(300));
+    }
 }
 
 pub fn debug(tag: &'static str, msg: impl Into<String>) {

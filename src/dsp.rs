@@ -18,8 +18,14 @@ pub fn rms_db(x: &[f32]) -> f32 {
     if x.is_empty() {
         return DB_MIN;
     }
-    let sum_sq: f32 = x.iter().map(|&v| v * v).sum();
+    let sum_sq: f32 = x
+        .iter()
+        .map(|&v| if v.is_finite() { v * v } else { 0.0 })
+        .sum();
     let rms = (sum_sq / x.len() as f32).sqrt();
+    if !rms.is_finite() {
+        return DB_MIN;
+    }
     (20.0 * (rms + 1e-9).log10()).clamp(DB_MIN, DB_MAX)
 }
 
@@ -71,9 +77,9 @@ impl HighPassFilter {
         self.b2 = b2 / a0;
         self.a1 = a1 / a0;
         self.a2 = a2 / a0;
-        self.reset();
     }
 
+    #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.z1 = 0.0;
         self.z2 = 0.0;
@@ -81,11 +87,17 @@ impl HighPassFilter {
 
     pub fn process_in_place(&mut self, buf: &mut [f32]) {
         for s in buf.iter_mut() {
-            let x = *s as f64;
+            let x = if s.is_finite() { *s as f64 } else { 0.0 };
             let y = self.b0 * x + self.z1;
             self.z1 = self.b1 * x - self.a1 * y + self.z2;
             self.z2 = self.b2 * x - self.a2 * y;
-            *s = y as f32;
+            if y.is_finite() && self.z1.is_finite() && self.z2.is_finite() {
+                *s = y as f32;
+            } else {
+                self.z1 = 0.0;
+                self.z2 = 0.0;
+                *s = 0.0;
+            }
         }
     }
 }
@@ -424,5 +436,37 @@ impl LinearResampler {
         }
         self.phase -= input.len() as f64;
         self.last = *input.last().unwrap_or(&0.0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rms_db_handles_non_finite_samples() {
+        let bad = [0.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 0.1];
+        let db = rms_db(&bad);
+        assert!(db.is_finite());
+        assert!((DB_MIN..=DB_MAX).contains(&db));
+    }
+
+    #[test]
+    fn hpf_recovers_from_nan_and_sweeps_smoothly() {
+        let mut hpf = HighPassFilter::new(80.0);
+        let mut buf = [0.1f32; FRAME];
+        buf[10] = f32::NAN;
+        hpf.process_in_place(&mut buf);
+        assert!(buf.iter().all(|s| s.is_finite()));
+
+        // Sweeping cutoff preserves filter continuity (no abrupt zero reset)
+        let mut sine = [0.0f32; FRAME];
+        for (i, s) in sine.iter_mut().enumerate() {
+            *s = (2.0 * PI * 440.0 * i as f32 / SR as f32).sin() * 0.5;
+        }
+        hpf.process_in_place(&mut sine);
+        hpf.set_cutoff(100.0);
+        hpf.process_in_place(&mut sine);
+        assert!(sine.iter().all(|s| s.is_finite()));
     }
 }

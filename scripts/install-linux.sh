@@ -56,7 +56,8 @@ install_desktop_files() {
     local desktop_src="$3"
 
     mkdir -p "${BIN_DIR}" "${APPS_DIR}" "${ICON_DIR}"
-    install -m 755 "${bin_src}" "${BIN_DIR}/clearwave"
+    install -m 755 "${bin_src}" "${BIN_DIR}/clearwave.new"
+    mv -f "${BIN_DIR}/clearwave.new" "${BIN_DIR}/clearwave"
     install -m 644 "${icon_src}" "${ICON_DIR}/clearwave.png"
     sed "s|^Exec=clearwave$|Exec=${BIN_DIR}/clearwave|" "${desktop_src}" \
         > "${APPS_DIR}/${APP_ID}.desktop"

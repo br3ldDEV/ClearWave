@@ -12,4 +12,4 @@ Terminal=false
 Categories=AudioVideo;Audio;Utility;
 Keywords=microphone;noise;suppression;denoise;pipewire;pulseaudio;discord;obs;
 StartupNotify=true
-StartupWMClass=ClearWave
+StartupWMClass=io.github.clearwave.ClearWave

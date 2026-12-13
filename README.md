@@ -37,10 +37,11 @@
 - **Single self-contained native Rust binary** — DeepFilterNet3, RNNoise, and the spectral engine are embedded directly into the executable, with no external DLLs or runtime dependencies.
 - **Ultra-low latency (~20–30 ms)** — lock-free ring buffers (`ringbuf`), 10 ms frames at 48 kHz, and a dedicated **Ultra-Low Latency** mode.
 - **Automatic virtual microphone on Linux** — ClearWave automatically creates a **`ClearWave Virtual Mic`** input device in PipeWire / PulseAudio on startup and cleanly removes it on exit. No third-party drivers required.
-- **Minimalist Discord-style UI** — live 48-bar audio meter with peak-hold, animated mascot, interactive input threshold scale, and on-the-fly **RU / EN** language switching.
+- **Customizable Discord-style UI** — 6 color themes (including Midnight OLED, Nord, Catppuccin, Cyberpunk, and Light), custom RGB accent colors, 3 live visualizers (Bars / Waveform / VU Meter), UI scaling (85–130%), corner styles, compact mode, animated mascot, and on-the-fly **RU / EN** language switching.
 - **Instant sound check** — one-click headphone monitoring (**Mic Test**) + **8-second Before / After recording test** that saves WAV files to the Desktop with built-in playback.
 - **One-click presets** — **Calls**, **Gaming**, and **Stream**.
-- **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), subtle Mute / Unmute chime in headphones, global hotkeys, and launch minimized to tray on startup.
+- **Built-in auto-updater** — automatic GitHub Releases update notifications with release notes and safe one-click download, `--selftest` verification, and atomic self-update on Windows & Linux.
+- **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), optional minimize-to-tray on close (exits cleanly by default), single-instance window wakeup, subtle Mute / Unmute chime in headphones, global hotkeys, and launch minimized to tray on startup.
 - **Built-in logs & diagnostics** — live DSP load monitoring (ms / 10 ms), XRuns counter, sample rate display, log rotation, crash reports, and a **Copy Report** button with automatic username redaction.
 
 ---
@@ -205,15 +206,17 @@ Output binary: `target\release\clearwave.exe`.
 ClearWave/
 ├── src/
 │   ├── main.rs          # Entry point, CLI flags, single-instance guard, window lifecycle
-│   ├── app.rs           # Discord-style GUI (egui), visualizer, presets, diagnostics window
+│   ├── app.rs           # Customizable GUI (egui), visualizers, presets, update & diagnostics UI
+│   ├── theme.rs         # Color themes, accent swatches/RGB, visualizer & corner styles, UI scale
+│   ├── updater.rs       # GitHub Releases update checker, verifier (--selftest), atomic self-updater
 │   ├── dsp.rs           # DeepFilterNet3, RNNoise, Spectral FFT, HPF, AGC, ChimeSynth
 │   ├── audio.rs         # Lock-free DSP thread, Before/After recording, WASAPI/cpal backend
 │   ├── audio_linux.rs   # Native PipeWire/PulseAudio backend and virtual microphone
-│   ├── tray.rs          # System tray: ksni (Linux D-Bus) / tray-icon (Windows)
+│   ├── tray.rs          # System tray: ksni + D-Bus watcher detection (Linux) / tray-icon (Windows)
 │   ├── hotkeys.rs       # Hotkeys: Wayland XDG GlobalShortcuts + X11 + Windows
-│   ├── platform.rs      # XDG/Windows paths, autostart, flock/Mutex, fonts, signals
-│   ├── config.rs        # Settings serialization and built-in presets
-│   ├── logger.rs        # Non-blocking file logger, rotation, panic hook, privacy filter
+│   ├── platform.rs      # XDG/Windows paths, autostart, single-instance IPC, fonts, signals
+│   ├── config.rs        # Settings & UI customization serialization, built-in presets
+│   ├── logger.rs        # Non-blocking file logger, flush, rotation, panic hook, privacy filter
 │   ├── i18n.rs          # RU / EN localization with platform-specific strings
 │   └── icon.rs          # Procedural pixel-art mascot and dynamic tray status icons
 ├── assets/linux/        # FreeDesktop .desktop entry for Linux

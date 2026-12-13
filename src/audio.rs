@@ -76,14 +76,16 @@ mod backend {
             .and_then(|d| d.name().ok())
     }
 
+    pub fn is_virtual_device_name(name: &str) -> bool {
+        let l = name.to_lowercase();
+        l.contains("cable input")
+            || l.contains("vb-audio")
+            || l.contains("voicemeeter")
+            || l.contains("virtual audio")
+    }
+
     pub fn has_virtual_cable(outputs: &[String]) -> bool {
-        outputs.iter().any(|n| {
-            let l = n.to_lowercase();
-            l.contains("cable input")
-                || l.contains("vb-audio")
-                || l.contains("voicemeeter")
-                || l.contains("virtual audio")
-        })
+        outputs.iter().any(|n| is_virtual_device_name(n))
     }
 
     pub fn find_virtual_cable(outputs: &[String]) -> Option<String> {
@@ -426,7 +428,7 @@ mod backend {
 pub use backend::{
     audio_server_label, cleanup_platform_audio, default_input_name, default_output_name,
     ensure_virtual_device, find_virtual_cable, has_virtual_cable, init_platform_audio,
-    list_input_devices, list_output_devices,
+    is_virtual_device_name, list_input_devices, list_output_devices,
 };
 
 #[derive(Clone, Debug)]
@@ -636,6 +638,8 @@ impl AudioEngine {
             Ok(v) => v,
             Err(err) => {
                 logger::error("AUDIO", &err);
+                // Avoid leaving output/monitor streams running without an active worker
+                self.stop();
                 *self.live.error.lock().unwrap() = err;
                 return;
             }
@@ -663,6 +667,7 @@ impl AudioEngine {
                 .map(|p| p.denoiser)
                 .unwrap_or(DenoiserKind::DeepFilterNet3);
             let mut active_kind = init_kind;
+            let mut failed_kind: Option<DenoiserKind> = None;
             let t_init = Instant::now();
             let mut denoiser = match Denoiser::create(init_kind) {
                 Ok(d) => {
@@ -732,13 +737,14 @@ impl AudioEngine {
 
                 let p = params.lock().unwrap().clone();
 
-                // Hot-swap denoiser seamlessly if changed
-                if p.denoiser != active_kind {
+                // Hot-swap denoiser seamlessly if changed (guard against retrying a failing engine at 100 Hz)
+                if p.denoiser != active_kind && failed_kind != Some(p.denoiser) {
                     let t_sw = Instant::now();
                     match Denoiser::create(p.denoiser) {
                         Ok(new_d) => {
                             denoiser = new_d;
                             active_kind = p.denoiser;
+                            failed_kind = None;
                             floor_db = None;
                             blocks_seen = 0;
                             comp.reset();
@@ -754,6 +760,7 @@ impl AudioEngine {
                             );
                         }
                         Err(err) => {
+                            failed_kind = Some(p.denoiser);
                             logger::error(
                                 "DSP",
                                 format!("Switch to {} failed: {err}", p.denoiser.label()),
@@ -761,6 +768,8 @@ impl AudioEngine {
                             *live.error.lock().unwrap() = err;
                         }
                     }
+                } else if p.denoiser == active_kind {
+                    failed_kind = None;
                 }
 
                 // Trigger mute chime if requested
@@ -771,9 +780,13 @@ impl AudioEngine {
                     chime.trigger(false);
                 }
 
-                // 1. Input gain
+                // 1. Input gain (and sanitize non-finite driver samples)
                 for s in raw_frame.iter_mut() {
-                    *s = (*s * p.mic_gain).clamp(-1.0, 1.0);
+                    *s = if s.is_finite() {
+                        (*s * p.mic_gain).clamp(-1.0, 1.0)
+                    } else {
+                        0.0
+                    };
                 }
                 clean_frame.copy_from_slice(&raw_frame);
 
@@ -992,20 +1005,38 @@ impl AudioEngine {
             logger::warn("USER", "Recording finished with 0 samples");
             return false;
         }
-        let _ = write_wav(path_raw, &raw);
-        let _ = write_wav(path_proc, &proc_s);
-        logger::info(
-            "USER",
-            format!(
-                "Saved {:.1}s recording -> {}, {}",
-                raw.len() as f32 / SR as f32,
-                path_raw.display(),
-                path_proc.display()
-            ),
-        );
+        let r1 = write_wav(path_raw, &raw);
+        let r2 = write_wav(path_proc, &proc_s);
+        let saved_ok = r1.is_ok() && r2.is_ok();
+        if let Err(e) = r1 {
+            logger::error(
+                "USER",
+                format!("Failed to save raw WAV to {}: {e}", path_raw.display()),
+            );
+        }
+        if let Err(e) = r2 {
+            logger::error(
+                "USER",
+                format!(
+                    "Failed to save processed WAV to {}: {e}",
+                    path_proc.display()
+                ),
+            );
+        }
+        if saved_ok {
+            logger::info(
+                "USER",
+                format!(
+                    "Saved {:.1}s recording -> {}, {}",
+                    raw.len() as f32 / SR as f32,
+                    path_raw.display(),
+                    path_proc.display()
+                ),
+            );
+        }
         *self.live.last_raw.lock().unwrap() = raw;
         *self.live.last_proc.lock().unwrap() = proc_s;
-        true
+        saved_ok
     }
 
     pub fn has_recording(&self) -> bool {

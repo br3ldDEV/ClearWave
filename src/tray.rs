@@ -33,8 +33,9 @@ impl From<&Text> for TrayLabels {
     }
 }
 
-fn wake_window(ctx: &egui::Context) {
+pub fn wake_window(ctx: &egui::Context) {
     ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
+    ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
     ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
     ctx.request_repaint();
 }
@@ -45,6 +46,11 @@ fn wake_window(ctx: &egui::Context) {
 pub struct TrayController {
     tray: Option<tray_icon::TrayIcon>,
     state: Option<TrayState>,
+    item_open: tray_icon::menu::MenuItem,
+    item_mute: tray_icon::menu::MenuItem,
+    item_dn: tray_icon::menu::MenuItem,
+    item_logs: tray_icon::menu::MenuItem,
+    item_quit: tray_icon::menu::MenuItem,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -87,45 +93,52 @@ impl TrayController {
                     .ok()
             });
 
-        std::thread::spawn(move || loop {
-            if let Ok(ev) = MenuEvent::receiver().try_recv() {
-                if ev.id == id_open {
-                    let _ = tx.send(TrayCommand::ShowWindow);
-                    wake_window(&ctx);
-                } else if ev.id == id_mute {
-                    let _ = tx.send(TrayCommand::ToggleMute);
-                    ctx.request_repaint();
-                } else if ev.id == id_dn {
-                    let _ = tx.send(TrayCommand::ToggleDenoise);
-                    ctx.request_repaint();
-                } else if ev.id == id_logs {
-                    let _ = tx.send(TrayCommand::OpenLogs);
-                    wake_window(&ctx);
-                } else if ev.id == id_quit {
-                    let _ = tx.send(TrayCommand::Quit);
-                    ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    ctx.request_repaint();
-                    std::thread::sleep(Duration::from_millis(350));
-                    std::process::exit(0);
+        let _ = std::thread::Builder::new()
+            .name("clearwave-tray".to_string())
+            .spawn(move || loop {
+                if let Ok(ev) = MenuEvent::receiver().try_recv() {
+                    if ev.id == id_open {
+                        let _ = tx.send(TrayCommand::ShowWindow);
+                        wake_window(&ctx);
+                    } else if ev.id == id_mute {
+                        let _ = tx.send(TrayCommand::ToggleMute);
+                        ctx.request_repaint();
+                    } else if ev.id == id_dn {
+                        let _ = tx.send(TrayCommand::ToggleDenoise);
+                        ctx.request_repaint();
+                    } else if ev.id == id_logs {
+                        let _ = tx.send(TrayCommand::OpenLogs);
+                        wake_window(&ctx);
+                    } else if ev.id == id_quit {
+                        let _ = tx.send(TrayCommand::Quit);
+                        wake_window(&ctx);
+                        std::thread::sleep(Duration::from_millis(1200));
+                        crate::logger::flush();
+                        std::process::exit(0);
+                    }
                 }
-            }
-            if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
-                if let TrayIconEvent::Click {
-                    button: MouseButton::Left,
-                    button_state: MouseButtonState::Up,
-                    ..
-                } = ev
-                {
-                    let _ = tx.send(TrayCommand::ShowWindow);
-                    wake_window(&ctx);
+                if let Ok(ev) = TrayIconEvent::receiver().try_recv() {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = ev
+                    {
+                        let _ = tx.send(TrayCommand::ShowWindow);
+                        wake_window(&ctx);
+                    }
                 }
-            }
-            std::thread::sleep(Duration::from_millis(25));
-        });
+                std::thread::sleep(Duration::from_millis(25));
+            });
 
         Self {
             tray,
             state: Some(TrayState::Active),
+            item_open,
+            item_mute,
+            item_dn,
+            item_logs,
+            item_quit,
         }
     }
 
@@ -141,7 +154,13 @@ impl TrayController {
         }
     }
 
-    pub fn set_labels(&mut self, _labels: TrayLabels) {}
+    pub fn set_labels(&mut self, labels: TrayLabels) {
+        self.item_open.set_text(&labels.open);
+        self.item_mute.set_text(&labels.mute);
+        self.item_dn.set_text(&labels.denoise);
+        self.item_logs.set_text(&labels.logs);
+        self.item_quit.set_text(&labels.quit);
+    }
 
     pub fn is_available(&self) -> bool {
         self.tray.is_some()
@@ -173,6 +192,33 @@ fn rgba_to_argb32(rgba: &[u8]) -> Vec<u8> {
         argb.push(px[2]);
     }
     argb
+}
+
+/// Checks whether a desktop StatusNotifierWatcher actually owns its D-Bus name.
+/// Without a watcher (e.g., vanilla GNOME without AppIndicator extension or a
+/// minimal Wayland compositor without a tray bar), `ksni::spawn()` still succeeds
+/// even though no icon will ever be rendered to the user.
+#[cfg(target_os = "linux")]
+fn probe_status_notifier_watcher() -> bool {
+    futures_lite::future::block_on(async {
+        let Ok(conn) = zbus::Connection::session().await else {
+            return false;
+        };
+        let Ok(dbus) = zbus::fdo::DBusProxy::new(&conn).await else {
+            return false;
+        };
+        for name in [
+            "org.kde.StatusNotifierWatcher",
+            "org.freedesktop.StatusNotifierWatcher",
+        ] {
+            if let Ok(bus_name) = zbus::names::BusName::try_from(name) {
+                if dbus.name_has_owner(bus_name).await.unwrap_or(false) {
+                    return true;
+                }
+            }
+        }
+        false
+    })
 }
 
 #[cfg(target_os = "linux")]
@@ -243,9 +289,16 @@ impl ksni::Tray for LinuxTray {
                 label: self.labels.quit.clone(),
                 activate: Box::new(|this: &mut Self| {
                     let _ = this.tx.send(TrayCommand::Quit);
-                    this.ctx
-                        .send_viewport_cmd(egui::ViewportCommand::Visible(true));
-                    this.ctx.request_repaint();
+                    wake_window(&this.ctx);
+                    // Fallback for Wayland compositors that pause egui update() while hidden
+                    let _ = std::thread::Builder::new()
+                        .name("clearwave-quit-watchdog".to_string())
+                        .spawn(|| {
+                            std::thread::sleep(std::time::Duration::from_millis(1200));
+                            crate::audio::cleanup_platform_audio();
+                            crate::logger::flush();
+                            std::process::exit(0);
+                        });
                 }),
                 ..Default::default()
             }
@@ -258,12 +311,20 @@ impl ksni::Tray for LinuxTray {
 pub struct TrayController {
     handle: Option<ksni::blocking::Handle<LinuxTray>>,
     state: Option<TrayState>,
+    watcher_present: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    stop_probe: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(target_os = "linux")]
 impl TrayController {
     pub fn new(labels: TrayLabels, tx: Sender<TrayCommand>, ctx: egui::Context) -> Self {
         use ksni::blocking::TrayMethods;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let watcher_present = Arc::new(AtomicBool::new(probe_status_notifier_watcher()));
+        let stop_probe = Arc::new(AtomicBool::new(false));
+
         let tray = LinuxTray {
             state: TrayState::Active,
             labels,
@@ -272,7 +333,14 @@ impl TrayController {
         };
         let handle = match tray.spawn() {
             Ok(h) => {
-                crate::logger::info("TRAY", "StatusNotifierItem tray icon initialized");
+                if watcher_present.load(Ordering::Relaxed) {
+                    crate::logger::info("TRAY", "StatusNotifierItem tray icon initialized");
+                } else {
+                    crate::logger::warn(
+                        "TRAY",
+                        "No StatusNotifierWatcher detected on D-Bus (tray icon may not be visible on this desktop)",
+                    );
+                }
                 Some(h)
             }
             Err(err) => {
@@ -280,9 +348,30 @@ impl TrayController {
                 None
             }
         };
+
+        if handle.is_some() {
+            let wp = Arc::clone(&watcher_present);
+            let sp = Arc::clone(&stop_probe);
+            let _ = std::thread::Builder::new()
+                .name("clearwave-tray-probe".to_string())
+                .spawn(move || {
+                    while !sp.load(Ordering::Relaxed) {
+                        for _ in 0..50 {
+                            if sp.load(Ordering::Relaxed) {
+                                return;
+                            }
+                            std::thread::sleep(std::time::Duration::from_millis(100));
+                        }
+                        wp.store(probe_status_notifier_watcher(), Ordering::Relaxed);
+                    }
+                });
+        }
+
         Self {
             handle,
             state: Some(TrayState::Active),
+            watcher_present,
+            stop_probe,
         }
     }
 
@@ -307,9 +396,14 @@ impl TrayController {
 
     pub fn is_available(&self) -> bool {
         self.handle.is_some()
+            && self
+                .watcher_present
+                .load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_probe
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }

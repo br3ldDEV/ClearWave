@@ -39,6 +39,7 @@ if ($PSScriptRoot) {
 }
 
 $Installed = $false
+$InstalledVersion = "1.1.0"
 
 # 1. Use local release binary if running from source tree
 if (-not $FromSource -and $LocalExe) {
@@ -54,6 +55,9 @@ if (-not $Installed -and -not $FromSource) {
         $Release = Invoke-RestMethod -Uri "https://api.github.com/repos/$Repo/releases/latest" -Headers @{ "User-Agent" = "ClearWave-Installer" }
         $Asset = $Release.assets | Where-Object { $_.name -like "*clearwave*.exe" } | Select-Object -First 1
         if ($Asset) {
+            if ($Release.tag_name) {
+                $InstalledVersion = ($Release.tag_name -replace '^[vV]', '')
+            }
             Write-Info "Загрузка $($Asset.name)..."
             Invoke-WebRequest -Uri $Asset.browser_download_url -OutFile $ExePath
             $Installed = $true
@@ -133,7 +137,7 @@ New-Item -Path $UninstallRegPath -Force | Out-Null
 Set-ItemProperty -Path $UninstallRegPath -Name "DisplayName" -Value "ClearWave"
 Set-ItemProperty -Path $UninstallRegPath -Name "DisplayIcon" -Value "$ExePath,0"
 Set-ItemProperty -Path $UninstallRegPath -Name "Publisher" -Value "br3ldDEV"
-Set-ItemProperty -Path $UninstallRegPath -Name "DisplayVersion" -Value "1.0.0"
+Set-ItemProperty -Path $UninstallRegPath -Name "DisplayVersion" -Value $InstalledVersion
 Set-ItemProperty -Path $UninstallRegPath -Name "InstallLocation" -Value $InstallDir
 Set-ItemProperty -Path $UninstallRegPath -Name "UninstallString" -Value "powershell.exe -NoProfile -ExecutionPolicy Bypass -File `"$UninstallerPath`""
 Set-ItemProperty -Path $UninstallRegPath -Name "NoModify" -Value 1 -Type DWord
