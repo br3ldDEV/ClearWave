@@ -1,124 +1,128 @@
 <div align="center">
 
-<img src="assets/icon512.png" alt="" width="128" />
+<img src="assets/icon512.png" alt="ClearWave" width="128" />
 
 # ClearWave
 
-### Ультранизкозадержечное AI-шумоподавление микрофона на чистом Rust
+### Ultra-low-latency AI microphone noise suppression in pure Rust
 
-**DeepFilterNet3 (AI) + RNNoise (AI) + Spectral • Задержка ~20 мс • Windows 10/11 и Linux**
+**DeepFilterNet3 (AI) + RNNoise (AI) + Spectral • ~20 ms latency • Windows 10/11 & Linux**
 
-| Язык | Windows | Linux | Задержка | Интерфейс |
+<p>
+  <b>English</b> • <a href="README.ru.md">Русский</a>
+</p>
+
+| Language | Windows | Linux | Latency | Interface |
 | :---: | :---: | :---: | :---: | :---: |
 | <img src="https://img.shields.io/badge/Rust-2021-orange?style=for-the-badge&logo=rust&logoColor=white" alt="" /> | <img src="https://img.shields.io/badge/Windows-10%20%2F%2011-0078D6?style=for-the-badge&logo=windows&logoColor=white" alt="" /> | <img src="https://img.shields.io/badge/Linux-PipeWire%20%2F%20PulseAudio-FCC624?style=for-the-badge&logo=linux&logoColor=black" alt="" /> | <img src="https://img.shields.io/badge/Latency-~20%20ms-23a559?style=for-the-badge" alt="" /> | <img src="https://img.shields.io/badge/UI-Discord--style%20egui-5865F2?style=for-the-badge" alt="" /> |
 
 <p>
-  <a href="#-возможности">Возможности</a> •
-  <a href="#-движки-шумоподавления">Движки</a> •
-  <a href="#-цепочка-обработки-dsp">DSP-цепочка</a> •
-  <a href="#-установка-на-linux">Linux</a> •
-  <a href="#-установка-на-windows">Windows</a> •
-  <a href="#-горячие-клавиши-и-cli">Хоткеи и CLI</a> •
-  <a href="#-архитектура">Архитектура</a>
+  <a href="#-features">Features</a> •
+  <a href="#-noise-suppression-engines">Engines</a> •
+  <a href="#-dsp-processing-pipeline">DSP Pipeline</a> •
+  <a href="#-linux-installation">Linux</a> •
+  <a href="#-windows-installation">Windows</a> •
+  <a href="#-hotkeys-and-cli">Hotkeys & CLI</a> •
+  <a href="#-architecture">Architecture</a>
 </p>
 
 </div>
 
-> **Благодарности:** Особая благодарность проекту [**HelmiPuh/Bzz-bzz**](https://github.com/HelmiPuh/Bzz-bzz) (*Portable noise cancellation for a microphone*) за вдохновение и отличную идею простого портативного шумоподавления микрофона.
+> **Acknowledgements:** Special thanks to [**HelmiPuh/Bzz-bzz**](https://github.com/HelmiPuh/Bzz-bzz) (*Portable noise cancellation for a microphone*) for the inspiration and the great idea of simple, portable microphone noise suppression.
 
 ---
 
-## ✨ Возможности
+## ✨ Features
 
-- **Один самодостаточный нативный бинарник на Rust** — модели DeepFilterNet3, RNNoise и спектральный движок вшиты прямо внутрь исполняемого файла, без внешних DLL и лишних зависимостей.
-- **Ультранизкая задержка (~20–30 мс)** — lock-free кольцевые буферы (`ringbuf`), фрейм 10 мс при 48 кГц и отдельный режим **Ultra-Low Latency**.
-- **Автоматический виртуальный микрофон на Linux** — ClearWave сам создаёт устройство **`ClearWave Virtual Mic`** в PipeWire / PulseAudio при запуске и аккуратно удаляет его при закрытии. Никаких сторонних драйверов.
-- **Минималистичный интерфейс в стиле Discord** — живой 48-полосный аудиометр с peak-hold, анимированный маскот, интерактивная шкала порога ввода, переключение языка **RU / EN** на лету.
-- **Мгновенная проверка звука** — мониторинг в наушники одной кнопкой + **тест записи 8 секунд («До» и «После»)** с сохранением WAV на рабочий стол и встроенным прослушиванием.
-- **Готовые пресеты в один клик** — **Созвоны**, **Игры**, **Стрим**.
-- **Работа в фоне** — динамическая иконка в трее (зелёная — активна, жёлтая — bypass, красная — mute), приятный звук Mute/Unmute в наушники, глобальные хоткеи и автозапуск в трее.
-- **Встроенные логи и диагностика** — мониторинг нагрузки DSP (мс / 10 мс), счётчик XRuns, частота дискретизации, ротация логов, крэш-репорты и кнопка **«Копировать отчёт»** с автоматическим скрытием имени пользователя.
+- **Single self-contained native Rust binary** — DeepFilterNet3, RNNoise, and the spectral engine are embedded directly into the executable, with no external DLLs or runtime dependencies.
+- **Ultra-low latency (~20–30 ms)** — lock-free ring buffers (`ringbuf`), 10 ms frames at 48 kHz, and a dedicated **Ultra-Low Latency** mode.
+- **Automatic virtual microphone on Linux** — ClearWave automatically creates a **`ClearWave Virtual Mic`** input device in PipeWire / PulseAudio on startup and cleanly removes it on exit. No third-party drivers required.
+- **Minimalist Discord-style UI** — live 48-bar audio meter with peak-hold, animated mascot, interactive input threshold scale, and on-the-fly **RU / EN** language switching.
+- **Instant sound check** — one-click headphone monitoring (**Mic Test**) + **8-second Before / After recording test** that saves WAV files to the Desktop with built-in playback.
+- **One-click presets** — **Calls**, **Gaming**, and **Stream**.
+- **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), subtle Mute / Unmute chime in headphones, global hotkeys, and launch minimized to tray on startup.
+- **Built-in logs & diagnostics** — live DSP load monitoring (ms / 10 ms), XRuns counter, sample rate display, log rotation, crash reports, and a **Copy Report** button with automatic username redaction.
 
 ---
 
-## 🧠 Движки шумоподавления
+## 🧠 Noise Suppression Engines
 
-Все 4 движка доступны сразу и переключаются **на лету** без перезапуска аудиопотоков:
+All 4 engines are available out of the box and can be switched **on the fly** without restarting audio streams:
 
-| Движок | Тип | Качество очистки | Нагрузка CPU | VAD (авто-гейт) | Лучше всего для |
+| Engine | Type | Cleanup Quality | CPU Usage | VAD (Auto Gate) | Best For |
 | :--- | :--- | :---: | :---: | :---: | :--- |
-| **DeepFilterNet3 (AI)** | Нейросеть (`tract`) | ⭐⭐⭐⭐⭐ | Средняя (~2–4 мс/фрейм) | ✅ по локальному SNR | Клавиатура, вентиляторы, эхо комнаты, созвоны и стримы |
-| **RNNoise (AI)** | Лёгкая RNN (`nnnoiseless`) | ⭐⭐⭐⭐ | Минимальная (<1% CPU) | ✅ встроенный VAD | Онлайн-игры, слабые CPU, максимальный FPS |
-| **Spectral (Soft)** | FFT-вычитание | ⭐⭐⭐ | Сверхнизкая | По уровню шума | Фоновый гул с минимальным вмешательством в голос |
-| **Spectral (Strong)** | Агрессивный FFT | ⭐⭐⭐ | Сверхнизкая | По уровню шума | Сильный постоянный шум (кулер, кондиционер) |
+| **DeepFilterNet3 (AI)** | Neural network (`tract`) | ⭐⭐⭐⭐⭐ | Medium (~2–4 ms/frame) | ✅ Local SNR-based | Keyboards, fans, room reverb, calls, and streaming |
+| **RNNoise (AI)** | Lightweight RNN (`nnnoiseless`) | ⭐⭐⭐⭐ | Minimal (<1% CPU) | ✅ Built-in VAD | Online gaming, low-end CPUs, maximum FPS |
+| **Spectral (Soft)** | FFT subtraction | ⭐⭐⭐ | Ultra-low | Noise-floor based | Background hum with minimal impact on voice timbre |
+| **Spectral (Strong)** | Aggressive FFT | ⭐⭐⭐ | Ultra-low | Noise-floor based | Heavy constant noise (PC fans, air conditioner) |
 
-### Встроенные пресеты
+### Built-in Presets
 
-| Пресет | Движок | Сила | HPF | Компрессор (AGC) | Гейт | Режим задержки |
+| Preset | Engine | Strength | HPF | Compressor (AGC) | Gate | Latency Mode |
 | :--- | :--- | :---: | :---: | :---: | :---: | :---: |
-| **Созвоны** | DeepFilterNet3 | 85% | 80 Гц | Вкл | Авто (380 / 200 мс) | Balanced |
-| **Игры** | RNNoise | 100% | 100 Гц | Выкл | Авто (220 / 130 мс) | **Ultra-Low** |
-| **Стрим** | DeepFilterNet3 | 70% | 70 Гц | Вкл | Ручной −48 дБ (450 / 240 мс) | Balanced |
+| **Calls** | DeepFilterNet3 | 85% | 80 Hz | On | Auto (380 / 200 ms) | Balanced |
+| **Gaming** | RNNoise | 100% | 100 Hz | Off | Auto (220 / 130 ms) | **Ultra-Low** |
+| **Stream** | DeepFilterNet3 | 70% | 70 Hz | On | Manual −48 dB (450 / 240 ms) | Balanced |
 
 ---
 
-## 🎛️ Цепочка обработки DSP
+## 🎛️ DSP Processing Pipeline
 
-Обработка ведётся покадрово (480 сэмплов = 10 мс @ 48 кГц) в выделенном реальном потоке без блокировок:
+Audio is processed frame by frame (480 samples = 10 ms @ 48 kHz) in a dedicated lock-free real-time thread:
 
 ```mermaid
 flowchart LR
-    MIC["🎙️ Микрофон"] --> GAIN["Усиление<br/>0–200%"]
-    GAIN --> HPF["Butterworth HPF<br/>60–150 Гц"]
-    HPF --> DN["AI / Spectral Шумодав<br/>Dry/Wet 0–100%"]
-    DN --> COMP["Компрессор / AGC"]
-    COMP --> GATE["Адаптивный Noise Gate<br/>+ Mute Ramp"]
-    GATE --> LIM["Мягкий tanh-лимитер"]
+    MIC["🎙️ Microphone"] --> GAIN["Input Gain<br/>0–200%"]
+    GAIN --> HPF["Butterworth HPF<br/>60–150 Hz"]
+    HPF --> DN["AI / Spectral Denoiser<br/>Dry/Wet 0–100%"]
+    DN --> COMP["Compressor / AGC"]
+    COMP --> GATE["Adaptive Noise Gate<br/>+ Mute Ramp"]
+    GATE --> LIM["Soft tanh Limiter"]
     LIM --> VMIC["🔊 Virtual Mic<br/>Discord / OBS / Zoom"]
-    LIM --> MON["🎧 Мониторинг<br/>+ Mute Chime"]
+    LIM --> MON["🎧 Monitoring<br/>+ Mute Chime"]
 ```
 
 ---
 
-## 🖥️ Кроссплатформенность (Windows и Linux)
+## 🖥️ Cross-Platform Support (Windows & Linux)
 
-| Подсистема | Windows 10 / 11 | Linux (X11 / Wayland) |
+| Subsystem | Windows 10 / 11 | Linux (X11 / Wayland) |
 | :--- | :--- | :--- |
-| **Аудио-движок** | `WASAPI` (`cpal`) | Нативный **PipeWire (`pipewire-pulse`) / PulseAudio** (`libpulse`) |
-| **Виртуальный микрофон** | [VB-CABLE](https://vb-audio.com/Cable/) (автоопределение) | **Встроенный `ClearWave Virtual Mic`** (автосоздание и автоочистка) |
-| **Системный трей** | Нативный Win32 (`tray-icon`) | **D-Bus StatusNotifierItem** (`ksni`, без зависимости от GTK) |
-| **Глобальные хоткеи** | Win32 (`global-hotkey`) | **X11** (`global-hotkey`) + **Wayland XDG GlobalShortcuts Portal** (`ashpd`) |
-| **Автозапуск** | Реестр `HKCU\...\Run` | XDG Autostart (`~/.config/autostart/clearwave.desktop`) |
-| **Конфиг и логи** | `%APPDATA%\ClearWave` | `$XDG_CONFIG_HOME/clearwave` (`~/.config/clearwave`) |
-| **Защита от дублей** | Named Mutex | `flock` в `$XDG_RUNTIME_DIR` |
+| **Audio Engine** | `WASAPI` (`cpal`) | Native **PipeWire (`pipewire-pulse`) / PulseAudio** (`libpulse`) |
+| **Virtual Microphone** | [VB-CABLE](https://vb-audio.com/Cable/) (auto-detected) | **Built-in `ClearWave Virtual Mic`** (auto-created & auto-cleaned) |
+| **System Tray** | Native Win32 (`tray-icon`) | **D-Bus StatusNotifierItem** (`ksni`, no GTK dependency) |
+| **Global Hotkeys** | Win32 (`global-hotkey`) | **X11** (`global-hotkey`) + **Wayland XDG GlobalShortcuts Portal** (`ashpd`) |
+| **Autostart** | Registry `HKCU\...\Run` | XDG Autostart (`~/.config/autostart/clearwave.desktop`) |
+| **Config & Logs** | `%APPDATA%\ClearWave` | `$XDG_CONFIG_HOME/clearwave` (`~/.config/clearwave`) |
+| **Single Instance** | Named Mutex | `flock` in `$XDG_RUNTIME_DIR` |
 
 ---
 
-## 🐧 Установка на Linux
+## 🐧 Linux Installation
 
-### ⚡ Быстрая установка (1 команда)
-Установщик сам скачает готовый релиз (а если нужно — установит зависимости и соберёт из исходников), создаст ярлык в меню приложений, иконку и проверит DSP:
+### ⚡ Quick Install (1 command)
+The installer automatically downloads the latest prebuilt release (or installs dependencies and compiles from source if needed), creates an application menu entry and icon, and verifies the DSP engines:
 
 ```bash
 curl -fsSL https://raw.githubusercontent.com/br3ldDEV/ClearWave/main/scripts/install-linux.sh | bash
 ```
 
-> **Ubuntu / Debian / Mint / Pop!_OS:** также можно просто скачать готовый пакет **`.deb`** со страницы [Releases](https://github.com/br3ldDEV/ClearWave/releases/latest) и установить его двойным кликом (или `sudo apt install ./clearwave_*_amd64.deb`).
+> **Ubuntu / Debian / Mint / Pop!_OS:** You can also download the prebuilt **`.deb`** package from [Releases](https://github.com/br3ldDEV/ClearWave/releases/latest) and install it with a double-click (or `sudo apt install ./clearwave_*_amd64.deb`).
 
-Удаление в 1 команду:
+Uninstall in 1 command:
 ```bash
 curl -fsSL https://raw.githubusercontent.com/br3ldDEV/ClearWave/main/scripts/install-linux.sh | bash -s -- --uninstall
 ```
 
-### Подключение в Discord / OBS / браузере
-1. Запустите **ClearWave** — в системе автоматически появится входное устройство **`ClearWave Virtual Mic`**.
-2. В ClearWave выберите свой физический микрофон и наушники (для прослушивания). Выход `ClearWave Virtual Mic` подставится сам.
-3. В **Discord / OBS / Zoom / браузере** выберите устройство ввода **`ClearWave Virtual Mic`**.
+### Connecting to Discord / OBS / Browser
+1. Launch **ClearWave** — an input device named **`ClearWave Virtual Mic`** will automatically appear in your system.
+2. In ClearWave, select your physical microphone and headphones (for monitoring). The `ClearWave Virtual Mic` output is selected automatically.
+3. In **Discord / OBS / Zoom / Browser**, select **`ClearWave Virtual Mic`** as your input device.
 
 <details>
-<summary><b>🛠️ Ручная сборка из исходников и AppImage (для разработчиков)</b></summary>
+<summary><b>🛠️ Build from Source & AppImage (for developers)</b></summary>
 
-Установите Rust через [rustup.rs](https://rustup.rs) и системные заголовки:
+Install Rust via [rustup.rs](https://rustup.rs) and the required system libraries:
 
 - **Ubuntu / Debian:**
   ```bash
@@ -133,10 +137,10 @@ curl -fsSL https://raw.githubusercontent.com/br3ldDEV/ClearWave/main/scripts/ins
   sudo pacman -S pkgconf libpulse libxkbcommon wayland libx11 libxi libxcursor libxrandr mesa
   ```
 
-Сборка и установка локально (или упаковка AppImage):
+Build and install locally (or package an AppImage):
 ```bash
 ./scripts/install-linux.sh --from-source
-# Портативный AppImage:
+# Portable AppImage:
 ./scripts/build-appimage.sh
 ```
 
@@ -144,110 +148,110 @@ curl -fsSL https://raw.githubusercontent.com/br3ldDEV/ClearWave/main/scripts/ins
 
 ---
 
-## 🪟 Установка на Windows
+## 🪟 Windows Installation
 
-### ⚡ Быстрая установка (1 команда в PowerShell)
-Установщик скачает `clearwave.exe`, создаст ярлыки в меню «Пуск» и на рабочем столе, зарегистрирует удаление в «Приложения и возможности» Windows и проверит наличие VB-CABLE:
+### ⚡ Quick Install (1 command in PowerShell)
+The installer downloads `clearwave.exe`, creates Start Menu and Desktop shortcuts, registers an uninstaller in Windows Apps & Features, and checks for VB-CABLE:
 
 ```powershell
 irm https://raw.githubusercontent.com/br3ldDEV/ClearWave/main/scripts/install-windows.ps1 | iex
 ```
 
-> Также можно просто скачать готовый **`clearwave.exe`** со страницы [Releases](https://github.com/br3ldDEV/ClearWave/releases/latest) и запустить без установки.
+> You can also simply download the standalone **`clearwave.exe`** from [Releases](https://github.com/br3ldDEV/ClearWave/releases/latest) and run it without installation.
 
-### Подключение в Discord / OBS
-1. Установите бесплатный виртуальный аудиокабель **[VB-CABLE](https://vb-audio.com/Cable/)** (ClearWave определит его автоматически).
-2. В **Discord / OBS / Zoom** выберите микрофон **`CABLE Output (VB-Audio Virtual Cable)`**.
+### Connecting to Discord / OBS
+1. Install the free virtual audio cable **[VB-CABLE](https://vb-audio.com/Cable/)** (ClearWave detects it automatically).
+2. In **Discord / OBS / Zoom**, select **`CABLE Output (VB-Audio Virtual Cable)`** as your microphone.
 
 <details>
-<summary><b>🛠️ Ручная сборка из исходников (для разработчиков)</b></summary>
+<summary><b>🛠️ Build from Source (for developers)</b></summary>
 
 ```powershell
 cargo build --release
-# или локальная установка из репозитория:
+# or install locally from the repository:
 .\scripts\install-windows.ps1
 ```
-Готовый файл: `target\release\clearwave.exe`.
+Output binary: `target\release\clearwave.exe`.
 
 </details>
 
 ---
 
-## ⌨️ Горячие клавиши и CLI
+## ⌨️ Hotkeys and CLI
 
-### Глобальные горячие клавиши
-| Комбинация | Действие |
+### Global Hotkeys
+| Shortcut | Action |
 | :--- | :--- |
-| `Ctrl + Shift + M` | Включить / выключить Mute микрофона (со звуковым сигналом в наушники) |
-| `Ctrl + Shift + N` | Включить / выключить шумоподавление (Bypass) |
+| `Ctrl + Shift + M` | Toggle microphone Mute (with an audible chime in headphones) |
+| `Ctrl + Shift + N` | Toggle noise suppression (Bypass) |
 
-### Флаги командной строки
-| Флаг | Описание |
+### Command-Line Flags
+| Flag | Description |
 | :--- | :--- |
-| `--tray` | Запуск сразу свёрнутым в системный трей |
-| `--portable` | Портативный режим: `config.json` и папка `logs/` хранятся рядом с бинарником (также включается файлом `portable.flag`) |
-| `--selftest` | Автономная проверка DeepFilterNet3, RNNoise, Spectral, HPF и Compressor без запуска GUI |
+| `--tray` | Start minimized directly to the system tray |
+| `--portable` | Portable mode: stores `config.json` and `logs/` next to the binary (also enabled via a `portable.flag` file) |
+| `--selftest` | Headless self-test for DeepFilterNet3, RNNoise, Spectral, HPF, and Compressor without launching the GUI |
 
 ```bash
-# Проверка всех DSP-движков без GUI
+# Test all DSP engines without launching the GUI
 ./target/release/clearwave --selftest
 ```
 
 ---
 
-## 🗂️ Архитектура
+## 🗂️ Architecture
 
 ```text
 ClearWave/
 ├── src/
-│   ├── main.rs          # Точка входа, CLI-флаги, защита от дублей, жизненный цикл окна
-│   ├── app.rs           # Discord-style GUI (egui), визуализатор, пресеты, окно диагностики
+│   ├── main.rs          # Entry point, CLI flags, single-instance guard, window lifecycle
+│   ├── app.rs           # Discord-style GUI (egui), visualizer, presets, diagnostics window
 │   ├── dsp.rs           # DeepFilterNet3, RNNoise, Spectral FFT, HPF, AGC, ChimeSynth
-│   ├── audio.rs         # Lock-free DSP-поток, запись До/После, WASAPI/cpal бэкенд
-│   ├── audio_linux.rs   # Нативный PipeWire/PulseAudio бэкенд и виртуальный микрофон
-│   ├── tray.rs          # Системный трей: ksni (Linux D-Bus) / tray-icon (Windows)
-│   ├── hotkeys.rs       # Хоткеи: Wayland XDG GlobalShortcuts + X11 + Windows
-│   ├── platform.rs      # XDG/Windows пути, автозапуск, flock/Mutex, шрифты, сигналы
-│   ├── config.rs        # Сериализация настроек и встроенные пресеты
-│   ├── logger.rs        # Неблокирующий файловый логгер, ротация, крэш-хук, privacy-фильтр
-│   ├── i18n.rs          # RU / EN локализация с платформенными строками
-│   └── icon.rs          # Процедурная генерация пиксель-арт маскота и статусных иконок трея
-├── assets/linux/        # FreeDesktop .desktop файл для Linux
-├── scripts/             # install-linux.sh, install-windows.ps1 и build-appimage.sh
-└── .github/workflows/   # CI/CD сборка и --selftest для Windows и Linux (.tar.gz + .deb)
+│   ├── audio.rs         # Lock-free DSP thread, Before/After recording, WASAPI/cpal backend
+│   ├── audio_linux.rs   # Native PipeWire/PulseAudio backend and virtual microphone
+│   ├── tray.rs          # System tray: ksni (Linux D-Bus) / tray-icon (Windows)
+│   ├── hotkeys.rs       # Hotkeys: Wayland XDG GlobalShortcuts + X11 + Windows
+│   ├── platform.rs      # XDG/Windows paths, autostart, flock/Mutex, fonts, signals
+│   ├── config.rs        # Settings serialization and built-in presets
+│   ├── logger.rs        # Non-blocking file logger, rotation, panic hook, privacy filter
+│   ├── i18n.rs          # RU / EN localization with platform-specific strings
+│   └── icon.rs          # Procedural pixel-art mascot and dynamic tray status icons
+├── assets/linux/        # FreeDesktop .desktop entry for Linux
+├── scripts/             # install-linux.sh, install-windows.ps1, and build-appimage.sh
+└── .github/workflows/   # CI/CD build & --selftest for Windows and Linux (.tar.gz + .deb)
 ```
 
 ---
 
-## ❓ Частые вопросы (Linux)
+## ❓ FAQ (Linux)
 
 <details>
-<summary><b>Не работают глобальные хоткеи на Wayland</b></summary>
+<summary><b>Global hotkeys don't work on Wayland</b></summary>
 
-Под Wayland глобальные сочетания клавиш работают через стандартный `xdg-desktop-portal` (`GlobalShortcuts`). Убедитесь, что:
-1. Ваш композитор поддерживает этот портал (**KDE Plasma 6**, **GNOME 48+**, **Hyprland** и др.).
-2. Приложение установлено через `./scripts/install-linux.sh`, чтобы портал мог сопоставить `app_id` с файлом `io.github.clearwave.ClearWave.desktop`.
+Under Wayland, global keyboard shortcuts work through the standard `xdg-desktop-portal` (`GlobalShortcuts`) interface. Make sure that:
+1. Your compositor supports this portal (**KDE Plasma 6**, **GNOME 48+**, **Hyprland**, etc.).
+2. The app was installed via `./scripts/install-linux.sh` so the portal can match the `app_id` with `io.github.clearwave.ClearWave.desktop`.
 
 </details>
 
 <details>
-<summary><b>Нет иконки в трее на GNOME</b></summary>
+<summary><b>No tray icon on GNOME</b></summary>
 
-По умолчанию в чистом GNOME отсутствует панель StatusNotifierItem. Установите расширение **AppIndicator and KStatusNotifierItem Support** — после этого иконка ClearWave появится в верхней панели. Если трей недоступен, нажатие на крестик окна корректно завершает программу.
-
-</details>
-
-<details>
-<summary><b>Не создаётся виртуальный микрофон на Linux</b></summary>
-
-ClearWave использует `pipewire-pulse` (стандарт в Ubuntu 22.10+, Fedora, Arch, SteamOS) или `pulseaudio`. Проверьте командой `pactl info`, что звуковой сервер запущен, и нажмите кнопку **«Создать микрофон»** в окне ClearWave.
+Stock GNOME does not include a StatusNotifierItem panel by default. Install the **AppIndicator and KStatusNotifierItem Support** extension — ClearWave's icon will then appear in the top bar. If no system tray is available, clicking the window's close button cleanly exits the application.
 
 </details>
 
 <details>
-<summary><b>Облегчённая сборка без DeepFilterNet3</b></summary>
+<summary><b>Virtual microphone is not created on Linux</b></summary>
 
-Если нужна сверхкомпактная сборка (только RNNoise + Spectral, без `tract`), отключите фичу по умолчанию:
+ClearWave uses `pipewire-pulse` (standard on Ubuntu 22.10+, Fedora, Arch, SteamOS) or `pulseaudio`. Run `pactl info` to verify that the audio server is running, then click **Create Virtual Mic** in the ClearWave window.
+
+</details>
+
+<details>
+<summary><b>Lightweight build without DeepFilterNet3</b></summary>
+
+If you need an ultra-compact build (RNNoise + Spectral only, without `tract`), disable the default feature:
 ```bash
 cargo build --release --no-default-features
 ```
@@ -258,6 +262,6 @@ cargo build --release --no-default-features
 
 <div align="center">
 
-<sub><b>ClearWave</b> • Сделано на Rust — <a href="https://github.com/br3ldDEV">br3ldDEV</a></sub>
+<sub><b>ClearWave</b> • Built with Rust — <a href="https://github.com/br3ldDEV">br3ldDEV</a></sub>
 
 </div>
