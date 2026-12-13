@@ -1,0 +1,10 @@
+/target/
+/dist/
+selftest.log
+config.json
+portable.flag
+ClearWave_before.wav
+ClearWave_after.wav
+*.log
+.DS_Store
+Thumbs.db

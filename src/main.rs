@@ -1,0 +1,85 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod app;
+mod audio;
+mod config;
+mod dsp;
+mod hotkeys;
+mod i18n;
+mod icon;
+mod logger;
+mod platform;
+mod tray;
+
+use app::ClearWaveApp;
+use eframe::egui;
+use std::sync::Arc;
+
+fn main() -> eframe::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    if args.iter().any(|a| a == "--selftest") {
+        match audio::run_selftest() {
+            Ok(msg) => {
+                let _ = std::fs::write("selftest.log", &msg);
+                println!("{msg}");
+                std::process::exit(0);
+            }
+            Err(err) => {
+                let _ = std::fs::write("selftest.log", &err);
+                eprintln!("SELFTEST FAILED: {err}");
+                std::process::exit(1);
+            }
+        }
+    }
+
+    // Prevent launching duplicate instances
+    let _single = match platform::SingleInstance::acquire() {
+        Some(guard) => guard,
+        None => return Ok(()),
+    };
+
+    platform::install_signal_handlers();
+    logger::init();
+    logger::info(
+        "APP",
+        format!(
+            "Starting ClearWave v{} ({} / {}, tray={}, portable={})",
+            env!("CARGO_PKG_VERSION"),
+            std::env::consts::OS,
+            platform::session_label(),
+            args.iter().any(|a| a == "--tray"),
+            args.iter().any(|a| a == "--portable")
+        ),
+    );
+
+    // Initialize platform audio (e.g. create PipeWire/PulseAudio virtual mic on Linux)
+    audio::init_platform_audio();
+
+    let start_in_tray = args.iter().any(|a| a == "--tray");
+    let icon_rgba = icon::generate_rgba(64, None);
+    let icon_data = egui::IconData {
+        rgba: icon_rgba,
+        width: 64,
+        height: 64,
+    };
+
+    let options = eframe::NativeOptions {
+        viewport: egui::ViewportBuilder::default()
+            .with_title("ClearWave")
+            .with_app_id("io.github.clearwave.ClearWave")
+            .with_inner_size([440.0, 620.0])
+            .with_min_inner_size([400.0, 520.0])
+            .with_icon(Arc::new(icon_data)),
+        ..Default::default()
+    };
+
+    let res = eframe::run_native(
+        "ClearWave",
+        options,
+        Box::new(move |cc| Ok(Box::new(ClearWaveApp::new(cc, start_in_tray)))),
+    );
+
+    audio::cleanup_platform_audio();
+    res
+}

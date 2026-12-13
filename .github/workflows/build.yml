@@ -1,0 +1,121 @@
+name: Build & Release (Windows + Linux)
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    name: Windows (x86_64)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run DSP self-test
+        run: .\target\release\clearwave.exe --selftest
+
+      - name: Upload Windows artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: clearwave-windows-x86_64
+          path: target/release/clearwave.exe
+
+  linux:
+    name: Linux (x86_64)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config \
+            libpulse-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libgl1-mesa-dev
+
+      - name: Build release binary
+        run: cargo build --release
+
+      - name: Run DSP self-test
+        run: ./target/release/clearwave --selftest
+
+      - name: Package Linux tarball and .deb
+        run: |
+          VERSION="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          mkdir -p dist/clearwave-linux-x86_64
+          cp target/release/clearwave dist/clearwave-linux-x86_64/
+          cp assets/icon512.png dist/clearwave-linux-x86_64/
+          cp assets/linux/io.github.clearwave.ClearWave.desktop dist/clearwave-linux-x86_64/
+          cp scripts/install-linux.sh dist/clearwave-linux-x86_64/
+          tar -czf "dist/clearwave-${VERSION}-linux-x86_64.tar.gz" -C dist clearwave-linux-x86_64
+
+          # Build .deb package
+          DEB_ROOT="dist/deb_pkg"
+          mkdir -p "${DEB_ROOT}/DEBIAN"
+          mkdir -p "${DEB_ROOT}/usr/bin"
+          mkdir -p "${DEB_ROOT}/usr/share/applications"
+          mkdir -p "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps"
+          install -m 755 target/release/clearwave "${DEB_ROOT}/usr/bin/clearwave"
+          install -m 644 assets/icon512.png "${DEB_ROOT}/usr/share/icons/hicolor/512x512/apps/clearwave.png"
+          install -m 644 assets/linux/io.github.clearwave.ClearWave.desktop \
+            "${DEB_ROOT}/usr/share/applications/io.github.clearwave.ClearWave.desktop"
+          cat > "${DEB_ROOT}/DEBIAN/control" <<EOF
+          Package: clearwave
+          Version: ${VERSION}
+          Section: sound
+          Priority: optional
+          Architecture: amd64
+          Depends: libpulse0, libxkbcommon0, libgl1
+          Maintainer: br3ldDEV
+          Description: Ultra-low-latency native Rust microphone noise suppression
+           Real-time DeepFilterNet3, RNNoise, and Spectral microphone noise suppression
+           with automatic PipeWire/PulseAudio virtual microphone creation.
+          EOF
+          dpkg-deb --build "${DEB_ROOT}" "dist/clearwave_${VERSION}_amd64.deb"
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: clearwave-linux-x86_64
+          path: |
+            dist/*.tar.gz
+            dist/*.deb
+
+  release:
+    name: Publish GitHub Release
+    needs: [windows, linux]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          generate_release_notes: true
+          files: artifacts/*

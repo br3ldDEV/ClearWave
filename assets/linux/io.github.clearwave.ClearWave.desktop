@@ -1,0 +1,15 @@
+[Desktop Entry]
+Type=Application
+Version=1.0
+Name=ClearWave
+GenericName=Microphone Noise Suppression
+GenericName[ru]=Шумоподавление микрофона
+Comment=Ultra-low-latency native Rust microphone noise suppression (DeepFilterNet3 + RNNoise + Spectral)
+Comment[ru]=Ультранизкозадержечное нейросетевое шумоподавление микрофона на Rust
+Exec=clearwave
+Icon=clearwave
+Terminal=false
+Categories=AudioVideo;Audio;Utility;
+Keywords=microphone;noise;suppression;denoise;pipewire;pulseaudio;discord;obs;
+StartupNotify=true
+StartupWMClass=ClearWave
