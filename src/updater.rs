@@ -1,5 +1,5 @@
 use crate::logger;
-use eframe::egui;
+use crate::platform::WindowWake;
 use serde::Deserialize;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -99,7 +99,7 @@ pub fn cleanup_old_binaries() {
 }
 
 /// Spawns a non-blocking background thread to check GitHub Releases for a newer ClearWave version.
-pub fn check_for_updates_async(tx: Sender<UpdateEvent>, ctx: egui::Context, startup_delay: bool) {
+pub fn check_for_updates_async(tx: Sender<UpdateEvent>, wake: WindowWake, startup_delay: bool) {
     let _ = std::thread::Builder::new()
         .name("clearwave-update-check".to_string())
         .spawn(move || {
@@ -130,18 +130,18 @@ pub fn check_for_updates_async(tx: Sender<UpdateEvent>, ctx: egui::Context, star
                     let _ = tx.send(UpdateEvent::Error(err));
                 }
             }
-            ctx.request_repaint();
+            wake.wake_from_bg();
         });
 }
 
 /// Spawns a background thread to download, verify (`--selftest`), install, and restart into the new release.
-pub fn perform_self_update_async(info: ReleaseInfo, tx: Sender<UpdateEvent>, ctx: egui::Context) {
+pub fn perform_self_update_async(info: ReleaseInfo, tx: Sender<UpdateEvent>, wake: WindowWake) {
     let _ = std::thread::Builder::new()
         .name("clearwave-self-update".to_string())
         .spawn(move || {
             let send = |ev: UpdateEvent| {
                 let _ = tx.send(ev);
-                ctx.request_repaint();
+                wake.wake_from_bg();
             };
 
             let Some(url) = info.download_url.clone() else {

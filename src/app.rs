@@ -77,12 +77,14 @@ pub struct ClearWaveApp {
     playing_processed: Option<bool>,
 
     // Tray & hotkeys
+    window_wake: platform::WindowWake,
     tray: TrayController,
     hotkeys: HotkeyController,
     tray_rx: Receiver<TrayCommand>,
     hk_rx: Receiver<HotkeyAction>,
     quitting: bool,
     hidden_to_tray: bool,
+    pending_focus_frames: u8,
 }
 
 impl ClearWaveApp {
@@ -140,24 +142,25 @@ impl ClearWaveApp {
 
         // Setup cross-platform system tray, single-instance wakeup IPC & global hotkeys
         let t = text(cfg.lang);
+        let window_wake = platform::WindowWake::new(cc);
         let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
         let ipc_tx = tray_tx.clone();
-        let ipc_ctx = cc.egui_ctx.clone();
+        let ipc_wake = window_wake.clone();
         platform::spawn_show_listener(move || {
             let _ = ipc_tx.send(TrayCommand::ShowWindow);
-            wake_window(&ipc_ctx);
+            ipc_wake.wake_from_bg();
         });
 
         #[cfg(target_os = "linux")]
         {
             let sig_tx = tray_tx.clone();
-            let sig_ctx = cc.egui_ctx.clone();
+            let sig_wake = window_wake.clone();
             let _ = std::thread::Builder::new()
                 .name("clearwave-signal-watch".to_string())
                 .spawn(move || loop {
                     if platform::terminate_requested() {
                         let _ = sig_tx.send(TrayCommand::Quit);
-                        wake_window(&sig_ctx);
+                        sig_wake.wake_from_bg();
                         std::thread::sleep(Duration::from_millis(1200));
                         cleanup_platform_audio();
                         logger::flush();
@@ -167,14 +170,25 @@ impl ClearWaveApp {
                 });
         }
 
-        let tray = TrayController::new(TrayLabels::from(t), tray_tx, cc.egui_ctx.clone());
+        let initial_tray_state = if cfg.denoise {
+            TrayState::Active
+        } else {
+            TrayState::Bypass
+        };
+        let tray = TrayController::new(
+            TrayLabels::from(t),
+            initial_tray_state,
+            tray_tx,
+            window_wake.clone(),
+        );
 
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyAction>();
-        let hotkeys = HotkeyController::new(cfg.hotkeys_enabled, hk_tx, cc.egui_ctx.clone());
+        let hotkeys =
+            HotkeyController::new(cfg.hotkeys_enabled, hk_tx, window_wake.clone());
 
         let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>();
         let update_state = if cfg.auto_check_updates {
-            updater::check_for_updates_async(update_tx.clone(), cc.egui_ctx.clone(), true);
+            updater::check_for_updates_async(update_tx.clone(), window_wake.clone(), true);
             UpdateUiState::Checking
         } else {
             UpdateUiState::Idle
@@ -183,9 +197,19 @@ impl ClearWaveApp {
         let mut hidden_to_tray = false;
         if start_in_tray {
             if tray.is_available() {
-                cc.egui_ctx
-                    .send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                hidden_to_tray = true;
+                if platform::is_wayland() {
+                    // winit's set_visible(false) is a no-op on Wayland; minimize cleanly
+                    // without suppressing UI rendering when restored from the panel/dock.
+                    cc.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                } else {
+                    cc.egui_ctx
+                        .send_viewport_cmd(egui::ViewportCommand::Visible(false));
+                    hidden_to_tray = true;
+                    window_wake.set_hidden(true);
+                    #[cfg(windows)]
+                    window_wake.schedule_hidden_poke(Duration::from_millis(80));
+                }
             } else {
                 logger::warn(
                     "TRAY",
@@ -222,12 +246,14 @@ impl ClearWaveApp {
             rec_started: None,
             rec_saved_hint: false,
             playing_processed: None,
+            window_wake,
             tray,
             hotkeys,
             tray_rx,
             hk_rx,
             quitting: false,
             hidden_to_tray,
+            pending_focus_frames: 0,
         }
     }
 
@@ -320,21 +346,64 @@ impl ClearWaveApp {
         self.tray.set_state(desired);
     }
 
-    fn trigger_update_check(&mut self, ctx: &egui::Context) {
-        self.manual_update_check = true;
-        self.update_state = UpdateUiState::Checking;
-        updater::check_for_updates_async(self.update_tx.clone(), ctx.clone(), false);
+    fn hide_to_tray(&mut self, ctx: &egui::Context) {
+        if platform::is_wayland() {
+            // Wayland does not support hiding top-level windows via set_visible(false);
+            // minimize instead and keep rendering enabled so restoring never shows a blank window.
+            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+            return;
+        }
+        self.hidden_to_tray = true;
+        self.pending_focus_frames = 0;
+        self.window_wake.set_hidden(true);
+        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
+        #[cfg(windows)]
+        {
+            // After ShowWindow(SW_HIDE) + WM_KILLFOCUS settle, deliver one native WM_PAINT
+            // so eframe resets ControlFlow::Poll back to ControlFlow::Wait (0% idle CPU).
+            self.window_wake
+                .schedule_hidden_poke(Duration::from_millis(80));
+            if let Some(started) = self.rec_started {
+                let remaining = Duration::from_secs(8)
+                    .saturating_sub(started.elapsed())
+                    .saturating_add(Duration::from_millis(50));
+                self.window_wake.schedule_hidden_poke(remaining);
+            }
+        }
     }
 
-    fn start_self_update(&mut self, info: ReleaseInfo, ctx: &egui::Context) {
+    fn restore_from_tray(&mut self, ctx: &egui::Context) {
+        self.hidden_to_tray = false;
+        self.window_wake.set_hidden(false);
+        wake_window(ctx);
+        #[cfg(target_os = "linux")]
+        if !platform::is_wayland() {
+            // On X11, set_visible(true) transitions to Visibility::YesWait until MapNotify
+            // arrives, so same-frame Focus is ignored by winit; retry focus after mapping.
+            self.pending_focus_frames = 3;
+        }
+    }
+
+    fn trigger_update_check(&mut self, _ctx: &egui::Context) {
+        self.manual_update_check = true;
+        self.update_state = UpdateUiState::Checking;
+        updater::check_for_updates_async(
+            self.update_tx.clone(),
+            self.window_wake.clone(),
+            false,
+        );
+    }
+
+    fn start_self_update(&mut self, info: ReleaseInfo, _ctx: &egui::Context) {
         self.update_state = UpdateUiState::Busy(info.clone(), UpdateStage::Downloading);
-        updater::perform_self_update_async(info, self.update_tx.clone(), ctx.clone());
+        updater::perform_self_update_async(info, self.update_tx.clone(), self.window_wake.clone());
     }
 
     fn shutdown_and_exit(&mut self, ctx: &egui::Context) {
         if self.quitting {
             return;
         }
+        let was_hidden = self.hidden_to_tray;
         logger::info("APP", "Shutting down ClearWave");
         self.quitting = true;
         self.cfg.save();
@@ -343,6 +412,15 @@ impl ClearWaveApp {
         cleanup_platform_audio();
         logger::flush();
         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        #[cfg(windows)]
+        if was_hidden {
+            // Deliver one more WM_PAINT so eframe processes ViewportEvent::Close immediately
+            // without flashing the hidden window on screen.
+            self.window_wake
+                .schedule_hidden_poke(Duration::from_millis(20));
+        }
+        #[cfg(not(windows))]
+        let _ = was_hidden;
         // Watchdog in case the windowing backend stalls on Close
         let _ = std::thread::Builder::new()
             .name("clearwave-exit-watchdog".to_string())
@@ -366,13 +444,11 @@ impl ClearWaveApp {
         while let Ok(cmd) = self.tray_rx.try_recv() {
             match cmd {
                 TrayCommand::ShowWindow => {
-                    self.hidden_to_tray = false;
-                    wake_window(ctx);
+                    self.restore_from_tray(ctx);
                 }
                 TrayCommand::OpenLogs => {
-                    self.hidden_to_tray = false;
                     self.logs_open = true;
-                    wake_window(ctx);
+                    self.restore_from_tray(ctx);
                 }
                 TrayCommand::ToggleMute => self.toggle_mute(),
                 TrayCommand::ToggleDenoise => self.toggle_denoise(),
@@ -442,12 +518,30 @@ impl eframe::App for ClearWaveApp {
             return;
         }
 
+        // If the OS or window manager restored/focused the window externally,
+        // never stay stuck in the hidden early-return state showing a blank frame.
+        let gained_focus = ctx.input(|i| {
+            i.events
+                .iter()
+                .any(|e| matches!(e, egui::Event::WindowFocused(true)))
+        });
+        if self.hidden_to_tray && gained_focus {
+            self.hidden_to_tray = false;
+            self.window_wake.set_hidden(false);
+        }
+
+        if self.pending_focus_frames > 0 && !self.hidden_to_tray {
+            self.pending_focus_frames -= 1;
+            if self.pending_focus_frames == 0 && !ctx.input(|i| i.focused) {
+                ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
+            }
+        }
+
         // Respect close_to_tray setting & real system tray availability
         if ctx.input(|i| i.viewport().close_requested()) {
             if self.cfg.close_to_tray && self.tray.is_available() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                self.hidden_to_tray = true;
+                self.hide_to_tray(ctx);
                 return;
             } else {
                 self.shutdown_and_exit(ctx);
@@ -472,12 +566,22 @@ impl eframe::App for ClearWaveApp {
             self.playing_processed = None;
         }
 
-        // Keep smooth animation while visible; sleep quietly when hidden
+        // Sleep quietly when hidden (on Windows, avoid request_repaint_after while hidden
+        // so eframe never enters a 100% CPU ControlFlow::Poll spin).
         if self.hidden_to_tray {
-            ctx.request_repaint_after(Duration::from_millis(250));
+            #[cfg(windows)]
+            if let Some(started) = self.rec_started {
+                let remaining = Duration::from_secs(8)
+                    .saturating_sub(started.elapsed())
+                    .saturating_add(Duration::from_millis(50));
+                self.window_wake.schedule_hidden_poke(remaining);
+            }
+            #[cfg(not(windows))]
+            if self.rec_started.is_some() || self.playing_processed.is_some() {
+                ctx.request_repaint_after(Duration::from_millis(250));
+            }
             return;
         }
-        ctx.request_repaint_after(Duration::from_millis(22));
 
         // Force clean immediate relayout on window maximize/fullscreen/restore transitions
         let screen_rect = ctx.screen_rect();
@@ -585,6 +689,11 @@ impl eframe::App for ClearWaveApp {
         if self.update_notes_open {
             self.render_update_notes_window(ctx, &pal, t);
         }
+
+        // Keep smooth animation only while visible and not transitioning to hidden/quitting
+        if !self.hidden_to_tray && !self.quitting {
+            ctx.request_repaint_after(Duration::from_millis(22));
+        }
     }
 }
 
@@ -668,8 +777,7 @@ impl ClearWaveApp {
                         .on_hover_text(t.hide_to_tray_tip)
                         .clicked()
                     {
-                        ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
-                        self.hidden_to_tray = true;
+                        self.hide_to_tray(ctx);
                     }
                 }
             });

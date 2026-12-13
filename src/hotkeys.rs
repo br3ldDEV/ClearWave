@@ -1,5 +1,5 @@
 use crate::logger;
-use eframe::egui;
+use crate::platform::WindowWake;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -23,11 +23,11 @@ pub struct HotkeyController {
     #[cfg(target_os = "linux")]
     tx: Sender<HotkeyAction>,
     #[cfg(target_os = "linux")]
-    ctx: egui::Context,
+    wake: WindowWake,
 }
 
 impl HotkeyController {
-    pub fn new(enabled: bool, tx: Sender<HotkeyAction>, ctx: egui::Context) -> Self {
+    pub fn new(enabled: bool, tx: Sender<HotkeyAction>, wake: WindowWake) -> Self {
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
 
         #[cfg(target_os = "linux")]
@@ -39,7 +39,7 @@ impl HotkeyController {
                 hk_denoise: None,
                 wayland_portal_started: false,
                 tx,
-                ctx,
+                wake,
             };
             // Only prompt/bind Wayland GlobalShortcuts portal if the user enabled hotkeys
             if enabled {
@@ -62,7 +62,7 @@ impl HotkeyController {
         #[cfg(target_os = "linux")]
         let tx_clone = tx.clone();
         #[cfg(target_os = "linux")]
-        let ctx_clone = ctx.clone();
+        let wake_clone = wake.clone();
 
         if let Some(mgr) = &manager {
             if enabled {
@@ -79,16 +79,20 @@ impl HotkeyController {
             let _ = std::thread::Builder::new()
                 .name("clearwave-hotkeys".to_string())
                 .spawn(move || loop {
-                    if let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+                    let mut woke = false;
+                    while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                         if ev.state == HotKeyState::Pressed && flag_bg.load(Ordering::Relaxed) {
                             if Some(ev.id) == mute_id {
                                 let _ = tx.send(HotkeyAction::ToggleMute);
-                                ctx.request_repaint();
+                                woke = true;
                             } else if Some(ev.id) == dn_id {
                                 let _ = tx.send(HotkeyAction::ToggleDenoise);
-                                ctx.request_repaint();
+                                woke = true;
                             }
                         }
+                    }
+                    if woke {
+                        wake.wake_from_bg();
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 });
@@ -110,7 +114,7 @@ impl HotkeyController {
             #[cfg(target_os = "linux")]
             tx: tx_clone,
             #[cfg(target_os = "linux")]
-            ctx: ctx_clone,
+            wake: wake_clone,
         }
     }
 
@@ -121,12 +125,12 @@ impl HotkeyController {
         }
         self.wayland_portal_started = true;
         let tx_portal = self.tx.clone();
-        let ctx_portal = self.ctx.clone();
+        let wake_portal = self.wake.clone();
         let flag_portal = Arc::clone(&self.enabled);
         let _ = std::thread::Builder::new()
             .name("clearwave-wayland-hotkeys".to_string())
             .spawn(move || {
-                if let Err(err) = run_wayland_portal_hotkeys(flag_portal, tx_portal, ctx_portal) {
+                if let Err(err) = run_wayland_portal_hotkeys(flag_portal, tx_portal, wake_portal) {
                     logger::info(
                         "HOTKEY",
                         format!(
@@ -169,7 +173,7 @@ impl HotkeyController {
 fn run_wayland_portal_hotkeys(
     enabled: Arc<AtomicBool>,
     tx: Sender<HotkeyAction>,
-    ctx: egui::Context,
+    wake: WindowWake,
 ) -> Result<(), String> {
     use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
     use futures_lite::StreamExt;
@@ -214,11 +218,11 @@ fn run_wayland_portal_hotkeys(
             match ev.shortcut_id() {
                 "toggle-mute" => {
                     let _ = tx.send(HotkeyAction::ToggleMute);
-                    ctx.request_repaint();
+                    wake.wake_from_bg();
                 }
                 "toggle-denoise" => {
                     let _ = tx.send(HotkeyAction::ToggleDenoise);
-                    ctx.request_repaint();
+                    wake.wake_from_bg();
                 }
                 _ => {}
             }

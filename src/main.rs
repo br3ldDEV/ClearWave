@@ -67,13 +67,20 @@ fn main() -> eframe::Result<()> {
         height: 64,
     };
 
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_title("ClearWave")
+        .with_app_id("io.github.clearwave.ClearWave")
+        .with_inner_size([440.0, 640.0])
+        .with_min_inner_size([400.0, 520.0])
+        .with_icon(Arc::new(icon_data));
+    // Avoid stealing focus when launched with `--tray` (eframe 0.31 briefly calls
+    // set_visible(true) after frame 1 before applying ViewportCommand::Visible(false)).
+    if start_in_tray {
+        viewport = viewport.with_active(false);
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_title("ClearWave")
-            .with_app_id("io.github.clearwave.ClearWave")
-            .with_inner_size([440.0, 640.0])
-            .with_min_inner_size([400.0, 520.0])
-            .with_icon(Arc::new(icon_data)),
+        viewport,
         ..Default::default()
     };
 

@@ -715,7 +715,7 @@ dependencies = [
 
 [[package]]
 name = "clearwave"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ashpd",
  "cpal",
@@ -730,6 +730,7 @@ dependencies = [
  "libpulse-simple-binding",
  "ndarray",
  "nnnoiseless",
+ "raw-window-handle",
  "ringbuf",
  "rustfft",
  "serde",

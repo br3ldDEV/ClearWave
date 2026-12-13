@@ -426,7 +426,8 @@ impl SingleInstance {
         use windows_sys::Win32::System::Threading::{
             CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
         };
-        let name = to_wide("Global\\ClearWaveAppSingleInstanceMutex");
+        use windows_sys::Win32::UI::WindowsAndMessaging::{AllowSetForegroundWindow, ASFW_ANY};
+        let name = to_wide("Local\\ClearWaveAppSingleInstanceMutex");
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
             if h.is_null() {
@@ -434,6 +435,8 @@ impl SingleInstance {
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
+                // Allow the already-running instance to bring its window to the foreground
+                AllowSetForegroundWindow(ASFW_ANY);
                 // Signal the already-running instance to show & focus its window
                 let ev_name = to_wide(SHOW_EVENT_NAME);
                 let ev = OpenEventW(EVENT_MODIFY_STATE, 0, ev_name.as_ptr());
@@ -566,3 +569,278 @@ impl SingleInstance {
 
 #[cfg(not(any(windows, target_os = "linux")))]
 pub fn spawn_show_listener(_on_show: impl Fn() + Send + 'static) {}
+
+// ── Cross-Platform Hidden-Window Wake Helper ────────────────────────────────
+
+/// Handle that reliably wakes `eframe::App::update()` from background threads,
+/// including on Windows when the root window is hidden to tray (`SW_HIDE`) or
+/// minimized (`SW_MINIMIZE`).
+///
+/// On Windows, `eframe 0.31` + `winit 0.30` only executes `App::update()` and
+/// `ViewportCommand`s upon `WM_PAINT`, and Win32 never synthesizes `WM_PAINT`
+/// from `RedrawWindow(..., RDW_INTERNALPAINT)` while a window is hidden.
+/// Delivering `WM_PAINT` via cross-thread `SendNotifyMessageW` wakes the Win32
+/// message loop directly without blocking the caller and resets `eframe`'s
+/// `ControlFlow::Poll` back to `ControlFlow::Wait` (0% idle CPU).
+#[derive(Clone)]
+pub struct WindowWake {
+    ctx: eframe::egui::Context,
+    #[cfg(windows)]
+    inner: std::sync::Arc<WindowsWakeInner>,
+}
+
+#[cfg(windows)]
+struct WindowsWakeInner {
+    hwnd: isize,
+    hidden_hint: std::sync::atomic::AtomicBool,
+    schedule: std::sync::Mutex<Option<std::time::Instant>>,
+    cv: std::sync::Condvar,
+}
+
+#[cfg(windows)]
+fn extract_hwnd(cc: &eframe::CreationContext<'_>) -> isize {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    cc.window_handle()
+        .ok()
+        .and_then(|wh| match wh.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        })
+        .unwrap_or(0)
+}
+
+#[cfg(windows)]
+fn win_needs_native_paint(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{IsIconic, IsWindow, IsWindowVisible};
+    if hwnd == 0 {
+        return false;
+    }
+    let h = hwnd as HWND;
+    unsafe { IsWindow(h) != 0 && (IsWindowVisible(h) == 0 || IsIconic(h) != 0) }
+}
+
+/// Must only be called from a background thread (never synchronously from the UI thread).
+#[cfg(windows)]
+fn win_send_hidden_paint(hwnd: isize) -> bool {
+    use windows_sys::Win32::Foundation::HWND;
+    use windows_sys::Win32::UI::WindowsAndMessaging::{SendNotifyMessageW, WM_PAINT};
+    if !win_needs_native_paint(hwnd) {
+        return false;
+    }
+    let h = hwnd as HWND;
+    unsafe { SendNotifyMessageW(h, WM_PAINT, 0, 0) != 0 }
+}
+
+impl WindowWake {
+    pub fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        #[cfg(windows)]
+        {
+            use std::sync::atomic::AtomicBool;
+            use std::sync::{Arc, Condvar, Mutex};
+
+            let hwnd = extract_hwnd(cc);
+            let inner = Arc::new(WindowsWakeInner {
+                hwnd,
+                hidden_hint: AtomicBool::new(false),
+                schedule: Mutex::new(None),
+                cv: Condvar::new(),
+            });
+
+            if hwnd != 0 {
+                let worker_inner = Arc::clone(&inner);
+                let _ = std::thread::Builder::new()
+                    .name("clearwave-win-wake".to_string())
+                    .spawn(move || {
+                        let mut guard = worker_inner.schedule.lock().unwrap();
+                        loop {
+                            match *guard {
+                                None => {
+                                    guard = worker_inner.cv.wait(guard).unwrap();
+                                }
+                                Some(deadline) => {
+                                    let now = std::time::Instant::now();
+                                    if now >= deadline {
+                                        *guard = None;
+                                        drop(guard);
+                                        win_send_hidden_paint(worker_inner.hwnd);
+                                        guard = worker_inner.schedule.lock().unwrap();
+                                    } else {
+                                        let wait_for = deadline.saturating_duration_since(now);
+                                        let (next_guard, _) =
+                                            worker_inner.cv.wait_timeout(guard, wait_for).unwrap();
+                                        guard = next_guard;
+                                    }
+                                }
+                            }
+                        }
+                    });
+            }
+
+            Self {
+                ctx: cc.egui_ctx.clone(),
+                inner,
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            Self {
+                ctx: cc.egui_ctx.clone(),
+            }
+        }
+    }
+
+    /// Updates whether the app considers itself hidden to tray (used to bridge
+    /// the sub-millisecond window before `ShowWindow(SW_HIDE)` finishes).
+    pub fn set_hidden(&self, hidden: bool) {
+        #[cfg(windows)]
+        {
+            self.inner
+                .hidden_hint
+                .store(hidden, std::sync::atomic::Ordering::Release);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = hidden;
+        }
+    }
+
+    /// Wakes `eframe::App::update()` from a background thread (tray, hotkeys, IPC, updater).
+    pub fn wake_from_bg(&self) {
+        #[cfg(windows)]
+        {
+            if win_send_hidden_paint(self.inner.hwnd) {
+                return;
+            }
+            self.ctx.request_repaint();
+            if self
+                .inner
+                .hidden_hint
+                .load(std::sync::atomic::Ordering::Acquire)
+            {
+                // In case `ShowWindow(SW_HIDE)` is about to run right after this call,
+                // schedule a fallback native paint so the event is never lost.
+                self.schedule_hidden_poke(std::time::Duration::from_millis(35));
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            self.ctx.request_repaint();
+        }
+    }
+
+    /// Schedules a single wake of `App::update()` after `delay` (safe to call from UI thread).
+    #[cfg(windows)]
+    pub fn schedule_hidden_poke(&self, delay: std::time::Duration) {
+        if self.inner.hwnd == 0 {
+            return;
+        }
+        let target = std::time::Instant::now() + delay;
+        if let Ok(mut guard) = self.inner.schedule.lock() {
+            *guard = Some(match *guard {
+                Some(existing) => existing.min(target),
+                None => target,
+            });
+            self.inner.cv.notify_one();
+        }
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    /// Verifies that cross-thread `SendNotifyMessageW(hwnd, WM_PAINT, 0, 0)` wakes
+    /// a hidden Win32 window (`SW_HIDE`) waiting in `MsgWaitForMultipleObjectsEx`
+    /// and delivers `WM_PAINT` directly to its `WndProc`.
+    #[test]
+    fn hidden_window_receives_cross_thread_wm_paint() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::{Duration, Instant};
+        use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+        use windows_sys::Win32::UI::WindowsAndMessaging::{
+            CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetWindowLongPtrW,
+            IsWindowVisible, MsgWaitForMultipleObjectsEx, PeekMessageW, RegisterClassW,
+            SetWindowLongPtrW, TranslateMessage, GWLP_USERDATA, MSG, MWMO_INPUTAVAILABLE,
+            PM_REMOVE, QS_ALLINPUT, WM_PAINT, WNDCLASSW, WS_OVERLAPPED,
+        };
+
+        unsafe extern "system" fn test_wndproc(
+            hwnd: HWND,
+            msg: u32,
+            wparam: WPARAM,
+            lparam: LPARAM,
+        ) -> LRESULT {
+            if msg == WM_PAINT {
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const AtomicBool;
+                if !ptr.is_null() {
+                    (*ptr).store(true, Ordering::SeqCst);
+                }
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+
+        let got_paint = Arc::new(AtomicBool::new(false));
+        let class_name = to_wide("ClearWaveHiddenPaintTestClass");
+        let hwnd = unsafe {
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(test_wndproc),
+                lpszClassName: class_name.as_ptr(),
+                ..std::mem::zeroed()
+            };
+            RegisterClassW(&wc);
+            let h = CreateWindowExW(
+                0,
+                class_name.as_ptr(),
+                std::ptr::null(),
+                WS_OVERLAPPED, // Notably NO WS_VISIBLE -> hidden window
+                0,
+                0,
+                100,
+                100,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null(),
+            );
+            assert!(!h.is_null(), "CreateWindowExW failed");
+            assert_eq!(IsWindowVisible(h), 0, "Window must start hidden");
+            SetWindowLongPtrW(h, GWLP_USERDATA, Arc::as_ptr(&got_paint) as isize);
+            h
+        };
+
+        let hwnd_raw = hwnd as isize;
+        let sender = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(25));
+            assert!(win_send_hidden_paint(hwnd_raw));
+        });
+
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !got_paint.load(Ordering::SeqCst) && Instant::now() < deadline {
+            unsafe {
+                MsgWaitForMultipleObjectsEx(
+                    0,
+                    std::ptr::null(),
+                    100,
+                    QS_ALLINPUT,
+                    MWMO_INPUTAVAILABLE,
+                );
+                let mut msg: MSG = std::mem::zeroed();
+                while PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_REMOVE) != 0 {
+                    TranslateMessage(&msg);
+                    DispatchMessageW(&msg);
+                }
+            }
+        }
+
+        sender.join().unwrap();
+        unsafe {
+            DestroyWindow(hwnd);
+        }
+        assert!(
+            got_paint.load(Ordering::SeqCst),
+            "Hidden Win32 window did not receive cross-thread WM_PAINT"
+        );
+    }
+}
