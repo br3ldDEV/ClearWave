@@ -61,20 +61,36 @@ struct GhAsset {
 }
 
 /// Parses a semver string like `"v1.2.3"`, `"1.2.3-rc1"`, or `"1.2"` into `(major, minor, patch)`.
+#[cfg(test)]
 pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
+    parse_semver_full(raw).map(|(maj, min, pat, _)| (maj, min, pat))
+}
+
+fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, bool)> {
     let trimmed = raw.trim().trim_start_matches(['v', 'V']);
-    let core = trimmed.split(['-', '+']).next()?;
+    let without_build = trimmed.split('+').next()?;
+    let (core, is_prerelease) = match without_build.split_once('-') {
+        Some((c, pre)) => (c, !pre.is_empty()),
+        None => (without_build, false),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch))
+    Some((major, minor, patch, is_prerelease))
 }
 
 /// Returns `true` if `candidate` is strictly newer than `current`.
 pub fn is_newer_version(current: &str, candidate: &str) -> bool {
-    match (parse_semver(current), parse_semver(candidate)) {
-        (Some(cur), Some(cand)) => cand > cur,
+    match (parse_semver_full(current), parse_semver_full(candidate)) {
+        (Some((c_maj, c_min, c_pat, c_pre)), Some((n_maj, n_min, n_pat, n_pre))) => {
+            match (n_maj, n_min, n_pat).cmp(&(c_maj, c_min, c_pat)) {
+                std::cmp::Ordering::Greater => true,
+                std::cmp::Ordering::Less => false,
+                // Stable release is newer than a prerelease of the same version
+                std::cmp::Ordering::Equal => c_pre && !n_pre,
+            }
+        }
         _ => false,
     }
 }
@@ -176,39 +192,215 @@ pub fn perform_self_update_async(info: ReleaseInfo, tx: Sender<UpdateEvent>, wak
 }
 
 fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
-    let body = http_get_text(RELEASES_LATEST_API)?;
-    let gh: GhRelease =
-        serde_json::from_str(&body).map_err(|e| format!("Invalid GitHub API JSON: {e}"))?;
+    match http_get_text(RELEASES_LATEST_API) {
+        Ok(body) => {
+            let gh: GhRelease = serde_json::from_str(&body)
+                .map_err(|e| format!("Invalid GitHub API JSON: {e}"))?;
 
-    if gh.draft || gh.prerelease {
+            if gh.draft || gh.prerelease {
+                return Ok(None);
+            }
+            if !is_newer_version(CURRENT_VERSION, &gh.tag_name) {
+                return Ok(None);
+            }
+
+            let version = gh
+                .tag_name
+                .trim()
+                .trim_start_matches(['v', 'V'])
+                .to_string();
+            let asset = pick_platform_asset(&gh.assets);
+            let can_self_update = asset.is_some() && is_current_exe_writable();
+
+            Ok(Some(ReleaseInfo {
+                version,
+                tag_name: gh.tag_name,
+                html_url: if gh.html_url.is_empty() {
+                    RELEASES_PAGE_URL.to_string()
+                } else {
+                    gh.html_url
+                },
+                body: gh.body,
+                download_url: asset.map(|a| a.browser_download_url.clone()),
+                asset_name: asset.map(|a| a.name.clone()),
+                asset_size: asset.map(|a| a.size).unwrap_or(0),
+                can_self_update,
+            }))
+        }
+        Err(api_err) => {
+            logger::warn(
+                "UPDATE",
+                format!("GitHub API failed ({api_err}); falling back to releases redirect"),
+            );
+            fetch_latest_release_via_redirect().map_err(|_| api_err)
+        }
+    }
+}
+
+fn extract_tag_from_release_url(url: &str) -> Option<String> {
+    let trimmed = url.trim().trim_end_matches('/');
+    let (_, tag) = trimmed.rsplit_once("/releases/tag/")?;
+    let tag = tag.split(['?', '#']).next()?.trim();
+    if tag.is_empty() {
+        None
+    } else {
+        Some(tag.to_string())
+    }
+}
+
+fn default_platform_asset_name(version: &str) -> Option<String> {
+    #[cfg(all(target_os = "windows", target_arch = "x86_64"))]
+    {
+        let _ = version;
+        Some("clearwave.exe".to_string())
+    }
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    {
+        Some(format!("clearwave-{version}-linux-x86_64.tar.gz"))
+    }
+    #[cfg(not(any(
+        all(target_os = "windows", target_arch = "x86_64"),
+        all(target_os = "linux", target_arch = "x86_64")
+    )))]
+    {
+        let _ = version;
+        None
+    }
+}
+
+fn fetch_latest_release_via_redirect() -> Result<Option<ReleaseInfo>, String> {
+    let final_url = http_resolve_redirect(RELEASES_PAGE_URL)?;
+    let Some(tag_name) = extract_tag_from_release_url(&final_url) else {
+        return Err(format!("Unexpected release redirect URL: {final_url}"));
+    };
+    if !is_newer_version(CURRENT_VERSION, &tag_name) {
         return Ok(None);
     }
-    if !is_newer_version(CURRENT_VERSION, &gh.tag_name) {
-        return Ok(None);
-    }
-
-    let version = gh
-        .tag_name
+    let version = tag_name
         .trim()
         .trim_start_matches(['v', 'V'])
         .to_string();
-    let asset = pick_platform_asset(&gh.assets);
-    let can_self_update = asset.is_some() && is_current_exe_writable();
+    let asset_name = default_platform_asset_name(&version);
+    let download_url = asset_name.as_ref().map(|name| {
+        format!("https://github.com/br3ldDEV/ClearWave/releases/download/{tag_name}/{name}")
+    });
+    let can_self_update = download_url.is_some() && is_current_exe_writable();
 
     Ok(Some(ReleaseInfo {
         version,
-        tag_name: gh.tag_name,
-        html_url: if gh.html_url.is_empty() {
-            RELEASES_PAGE_URL.to_string()
-        } else {
-            gh.html_url
-        },
-        body: gh.body,
-        download_url: asset.map(|a| a.browser_download_url.clone()),
-        asset_name: asset.map(|a| a.name.clone()),
-        asset_size: asset.map(|a| a.size).unwrap_or(0),
+        tag_name,
+        html_url: final_url,
+        body: String::new(),
+        download_url,
+        asset_name,
+        asset_size: 0,
         can_self_update,
     }))
+}
+
+fn http_resolve_redirect(url: &str) -> Result<String, String> {
+    let ua = format!("ClearWave/{CURRENT_VERSION}");
+
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("curl.exe");
+        configure_hidden(&mut cmd);
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-A",
+            &ua,
+            "-o",
+            "NUL",
+            "-w",
+            "%{url_effective}",
+            url,
+        ]);
+        if let Ok(out) = cmd.output() {
+            if out.status.success() {
+                let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !effective.is_empty() {
+                    return Ok(effective);
+                }
+            }
+        }
+        let esc_url = url.replace('\'', "''");
+        let ps_script = format!(
+            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}'}}).BaseResponse.ResponseUri.AbsoluteUri"
+        );
+        let mut ps = Command::new("powershell.exe");
+        configure_hidden(&mut ps);
+        ps.args(["-NoProfile", "-NonInteractive", "-Command", &ps_script]);
+        let out = ps
+            .output()
+            .map_err(|e| format!("Failed to resolve redirect: {e}"))?;
+        if !out.status.success() {
+            let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(format!("Redirect error: {stderr}"));
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).trim().to_string())
+    }
+
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("curl");
+        configure_hidden(&mut cmd);
+        cmd.args([
+            "-fsSL",
+            "--connect-timeout",
+            "8",
+            "--max-time",
+            "15",
+            "-A",
+            &ua,
+            "-o",
+            "/dev/null",
+            "-w",
+            "%{url_effective}",
+            url,
+        ]);
+        match cmd.output() {
+            Ok(out) if out.status.success() => {
+                let effective = String::from_utf8_lossy(&out.stdout).trim().to_string();
+                if !effective.is_empty() {
+                    return Ok(effective);
+                }
+                Err("Empty redirect URL".to_string())
+            }
+            _ => {
+                let mut wget = Command::new("wget");
+                configure_hidden(&mut wget);
+                wget.args([
+                    "--spider",
+                    "-S",
+                    "--timeout=15",
+                    &format!("--user-agent={ua}"),
+                    url,
+                ]);
+                let out = wget
+                    .output()
+                    .map_err(|e| format!("Neither curl nor wget succeeded: {e}"))?;
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                for line in stderr.lines() {
+                    let trimmed = line.trim();
+                    if let Some(loc) = trimmed
+                        .strip_prefix("Location:")
+                        .or_else(|| trimmed.strip_prefix("location:"))
+                    {
+                        let candidate = loc.trim().split_whitespace().next().unwrap_or("");
+                        if candidate.contains("/releases/tag/") {
+                            return Ok(candidate.to_string());
+                        }
+                    }
+                }
+                Err("Could not determine latest release redirect".to_string())
+            }
+        }
+    }
 }
 
 fn pick_platform_asset(assets: &[GhAsset]) -> Option<&GhAsset> {
@@ -314,9 +506,10 @@ fn http_get_text(url: &str) -> Result<String, String> {
             });
         }
         // Fallback to PowerShell if curl.exe is unavailable
+        let esc_url = url.replace('\'', "''");
         let ps_script = format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{url}' -Headers @{{'User-Agent'='{ua}';'Accept'='application/vnd.github+json'}}).Content"
+             (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}';'Accept'='application/vnd.github+json'}}).Content"
         );
         let mut ps = Command::new("powershell.exe");
         configure_hidden(&mut ps);
@@ -411,10 +604,11 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("Download failed: {stderr}"));
         }
+        let esc_url = url.replace('\'', "''");
         let esc_dest = dest_str.replace('\'', "''");
         let ps_script = format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
-             Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri '{url}' -Headers @{{'User-Agent'='{ua}'}} -OutFile '{esc_dest}'"
+             Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}'}} -OutFile '{esc_dest}'"
         );
         let mut ps = Command::new("powershell.exe");
         configure_hidden(&mut ps);
@@ -656,7 +850,22 @@ mod tests {
         assert!(is_newer_version("1.0.0", "v1.1.0"));
         assert!(is_newer_version("1.1.0", "v1.1.1"));
         assert!(is_newer_version("1.2.0", "v1.10.0"));
+        assert!(is_newer_version("1.2.0-rc1", "v1.2.0"));
+        assert!(!is_newer_version("1.2.0", "v1.2.0-rc1"));
         assert!(!is_newer_version("1.1.0", "v1.1.0"));
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
+
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/br3ldDEV/ClearWave/releases/tag/v1.2.0"
+            ),
+            Some("v1.2.0".to_string())
+        );
+        assert_eq!(
+            extract_tag_from_release_url(
+                "https://github.com/br3ldDEV/ClearWave/releases/latest"
+            ),
+            None
+        );
     }
 }

@@ -466,10 +466,15 @@ impl ClearWaveApp {
                     } else {
                         UpdateUiState::Idle
                     };
+                    self.manual_update_check = false;
                 }
                 UpdateEvent::Available(info) => {
                     if self.manual_update_check {
-                        self.cfg.dismissed_update_version.clear();
+                        if !self.cfg.dismissed_update_version.is_empty() {
+                            self.cfg.dismissed_update_version.clear();
+                            self.cfg.save();
+                        }
+                        self.manual_update_check = false;
                     }
                     self.update_state = UpdateUiState::Available(info);
                 }
@@ -496,6 +501,7 @@ impl ClearWaveApp {
                     } else {
                         self.update_state = UpdateUiState::Idle;
                     }
+                    self.manual_update_check = false;
                 }
             }
         }
@@ -563,6 +569,7 @@ impl eframe::App for ClearWaveApp {
         }
 
         if self.playing_processed.is_some() && !self.engine.is_playing() {
+            self.engine.stop_playback();
             self.playing_processed = None;
         }
 

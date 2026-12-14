@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, DenoiserKind};
 use crate::dsp::{
-    rms_db, ChimeSynth, Denoiser, HighPassFilter, VoiceCompressor, DB_MIN, FRAME, SR,
+    rms_db, soft_headroom_guard, ChimeSynth, DcBlocker, Denoiser, HighPassFilter, PeakLimiter,
+    VoiceCompressor, DB_MIN, FRAME, SR,
 };
 use crate::logger;
 use ringbuf::traits::*;
@@ -18,7 +19,7 @@ mod backend;
 
 #[cfg(not(target_os = "linux"))]
 mod backend {
-    use crate::dsp::{LinearResampler, FRAME, SR};
+    use crate::dsp::{CubicResampler, StereoDownmixer, FRAME, SR};
     use crate::logger;
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{Device, SampleFormat, Stream, StreamConfig};
@@ -162,7 +163,7 @@ mod backend {
 
         let prime_samples = FRAME * prime_blocks.max(1);
         let mut primed = false;
-        let mut resampler = LinearResampler::new(SR, out_sr);
+        let mut resampler = CubicResampler::new(SR, out_sr);
         let mut src_chunk = Vec::<f32>::with_capacity(FRAME * 2);
         let mut resampled = Vec::<f32>::with_capacity(FRAME * 2);
         let mut pending = VecDeque::<f32>::with_capacity(FRAME * 4);
@@ -296,7 +297,8 @@ mod backend {
             ),
         );
 
-        let mut in_resampler = LinearResampler::new(in_sr, SR);
+        let mut in_resampler = CubicResampler::new(in_sr, SR);
+        let mut downmixer = StereoDownmixer::new();
         let mut mono_tmp = Vec::<f32>::with_capacity(2048);
         let mut resamp_tmp = Vec::<f32>::with_capacity(2048);
         let err_fn = |err| logger::error("AUDIO", format!("Input stream error: {err}"));
@@ -305,10 +307,7 @@ mod backend {
             SampleFormat::F32 => in_dev.build_input_stream(
                 &in_cfg,
                 move |data: &[f32], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(in_ch) {
-                        mono_tmp.push(frame[0]);
-                    }
+                    downmixer.downmix_f32(data, in_ch, &mut mono_tmp);
                     in_resampler.process(&mono_tmp, &mut resamp_tmp);
                     let _ = in_prod.push_slice(&resamp_tmp);
                 },
@@ -318,10 +317,7 @@ mod backend {
             SampleFormat::I16 => in_dev.build_input_stream(
                 &in_cfg,
                 move |data: &[i16], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(in_ch) {
-                        mono_tmp.push(frame[0] as f32 / 32768.0);
-                    }
+                    downmixer.downmix_i16(data, in_ch, &mut mono_tmp);
                     in_resampler.process(&mono_tmp, &mut resamp_tmp);
                     let _ = in_prod.push_slice(&resamp_tmp);
                 },
@@ -331,10 +327,7 @@ mod backend {
             SampleFormat::U16 => in_dev.build_input_stream(
                 &in_cfg,
                 move |data: &[u16], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(in_ch) {
-                        mono_tmp.push((frame[0] as f32 / 65535.0) * 2.0 - 1.0);
-                    }
+                    downmixer.downmix_u16(data, in_ch, &mut mono_tmp);
                     in_resampler.process(&mono_tmp, &mut resamp_tmp);
                     let _ = in_prod.push_slice(&resamp_tmp);
                 },
@@ -362,7 +355,7 @@ mod backend {
         let (cfg, fmt) = pick_output_config(&dev).ok()?;
         let ch = cfg.channels.max(1) as usize;
         let out_sr = cfg.sample_rate.0;
-        let mut resampler = LinearResampler::new(SR, out_sr);
+        let mut resampler = CubicResampler::new(SR, out_sr);
         let mut converted = Vec::new();
         resampler.process(&samples, &mut converted);
 
@@ -403,6 +396,27 @@ mod backend {
                         } else {
                             active_cb.store(false, Ordering::Relaxed);
                             0
+                        };
+                        for slot in frame.iter_mut() {
+                            *slot = s;
+                        }
+                    }
+                },
+                err_fn,
+                None,
+            ),
+            SampleFormat::U16 => dev.build_output_stream(
+                &cfg,
+                move |data: &mut [u16], _| {
+                    for frame in data.chunks_exact_mut(ch) {
+                        let s = if pos < converted.len() {
+                            let v = (((converted[pos] * gain).clamp(-1.0, 1.0) * 0.5 + 0.5)
+                                * 65535.0) as u16;
+                            pos += 1;
+                            v
+                        } else {
+                            active_cb.store(false, Ordering::Relaxed);
+                            32768
                         };
                         for slot in frame.iter_mut() {
                             *slot = s;
@@ -577,6 +591,12 @@ impl AudioEngine {
         if let Ok(mut p) = self.params.lock() {
             *p = AudioParams::from(cfg);
         }
+        let lookahead_ms = if cfg.ultra_low_latency { 0.0 } else { 10.0 };
+        let prime_blocks = if cfg.ultra_low_latency { 1 } else { 2 };
+        let est_ms = 10.0 + 10.0 + lookahead_ms + (prime_blocks as f32 * 10.0);
+        self.live
+            .latency_ms_bits
+            .store(est_ms.to_bits(), Ordering::Relaxed);
     }
 
     pub fn start(&mut self, mic_name: &str, out_name: Option<&str>, mon_name: &str) {
@@ -694,8 +714,10 @@ impl AudioEngine {
             };
             *live.active_engine.lock().unwrap() = active_kind;
 
+            let mut dc_block = DcBlocker::new();
             let mut hpf = HighPassFilter::new(80.0);
             let mut comp = VoiceCompressor::new();
+            let mut limiter = PeakLimiter::new();
             let mut chime = ChimeSynth::new();
 
             let mut raw_frame = [0.0f32; FRAME];
@@ -711,6 +733,13 @@ impl AudioEngine {
             let mut gate_open = false;
             let mut hold_left: i32 = 0;
             let mut gate_g: f32 = 0.0;
+            let init_p = params.lock().map(|p| p.clone()).ok();
+            let mut prev_mic_gain: f32 = init_p.as_ref().map(|p| p.mic_gain).unwrap_or(1.0);
+            let mut prev_wet_mix: f32 = init_p
+                .as_ref()
+                .map(|p| if p.denoise { p.denoise_mix.clamp(0.0, 1.0) } else { 0.0 })
+                .unwrap_or(1.0);
+            let mut prev_mon_gain: f32 = init_p.as_ref().map(|p| p.monitor_gain).unwrap_or(1.0);
             let mut wave_hist = [0.0f32; 48];
             let mut wave_idx = 0usize;
             let mut smooth_dsp_us: f32 = 0.0;
@@ -780,32 +809,55 @@ impl AudioEngine {
                     chime.trigger(false);
                 }
 
-                // 1. Input gain (and sanitize non-finite driver samples)
+                // 1. Sanitize non-finite driver samples, remove DC offset, and apply smooth ramped input gain
                 for s in raw_frame.iter_mut() {
-                    *s = if s.is_finite() {
-                        (*s * p.mic_gain).clamp(-1.0, 1.0)
-                    } else {
-                        0.0
-                    };
+                    if !s.is_finite() {
+                        *s = 0.0;
+                    }
+                }
+                dc_block.process_in_place(&mut raw_frame);
+                let g_in0 = prev_mic_gain;
+                let g_in1 = if p.mic_gain.is_finite() {
+                    p.mic_gain.clamp(0.0, 4.0)
+                } else {
+                    1.0
+                };
+                prev_mic_gain = g_in1;
+                let inv_frame = 1.0 / FRAME as f32;
+                for (i, s) in raw_frame.iter_mut().enumerate() {
+                    let g = g_in0 + (g_in1 - g_in0) * (i as f32 * inv_frame);
+                    *s = (*s * g).clamp(-4.0, 4.0);
                 }
                 clean_frame.copy_from_slice(&raw_frame);
 
-                // 2. High-Pass Filter
+                // 2. High-Pass Filter (before headroom guard & denoiser so sub-bass rumble doesn't trigger clipping)
                 if p.hpf_enabled {
                     hpf.set_cutoff(p.hpf_cutoff);
                     hpf.process_in_place(&mut clean_frame);
                 }
+                // Soft headroom guard before AI denoiser (linear 1:1 below 0.92, avoids harsh hard clipping)
+                for s in clean_frame.iter_mut() {
+                    *s = soft_headroom_guard(*s);
+                }
 
-                // 3. AI / Spectral Denoiser + Dry/Wet mix
-                let prob = if p.denoise {
+                // 3. AI / Spectral Denoiser + Click-free Dry/Wet crossfade (even on bypass toggle)
+                let target_mix = if p.denoise {
+                    p.denoise_mix.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let mix0 = prev_wet_mix;
+                let mix1 = target_mix;
+                prev_wet_mix = mix1;
+                let prob = if mix0 > 0.001 || mix1 > 0.001 {
                     let pr = denoiser.process(&clean_frame, &mut dn_frame);
-                    let mix = p.denoise_mix.clamp(0.0, 1.0);
-                    if mix < 0.999 {
+                    if mix0 < 0.999 || mix1 < 0.999 {
                         for i in 0..FRAME {
+                            let mix = mix0 + (mix1 - mix0) * (i as f32 * inv_frame);
                             dn_frame[i] = dn_frame[i] * mix + clean_frame[i] * (1.0 - mix);
                         }
                     }
-                    pr
+                    if p.denoise { pr } else { None }
                 } else {
                     dn_frame.copy_from_slice(&clean_frame);
                     None
@@ -878,23 +930,52 @@ impl AudioEngine {
                     comp.process_in_place(&mut yd, voice);
                 }
 
-                // 7. Smooth Gate / Mute Ramp + Soft Limiter
-                let release_step = 10.0 / (p.release_ms.max(20) as f32);
+                // 7. Natural Gate / Mute Envelope (2 ms cosine attack + exponential release) + Studio Peak Limiter
                 let g0 = gate_g;
-                let g1 = if muted {
-                    (g0 - release_step.max(0.25)).max(0.0)
+                if muted {
+                    let g1 = (g0 - 0.35).max(0.0);
+                    gate_g = g1;
+                    for i in 0..FRAME {
+                        let ramp = g0 + (g1 - g0) * (i as f32 * inv_frame);
+                        out_frame[i] = yd[i] * ramp;
+                    }
                 } else if voice {
-                    1.0
+                    // Fast 2 ms (96-sample) half-cosine attack preserves initial consonants without clicks
+                    const ATTACK_SAMPLES: usize = 96;
+                    gate_g = 1.0;
+                    if g0 < 0.999 {
+                        for i in 0..FRAME {
+                            let ramp = if i < ATTACK_SAMPLES {
+                                let t = i as f32 / ATTACK_SAMPLES as f32;
+                                let s = 0.5 - 0.5 * (std::f32::consts::PI * t).cos();
+                                g0 + (1.0 - g0) * s
+                            } else {
+                                1.0
+                            };
+                            out_frame[i] = yd[i] * ramp;
+                        }
+                    } else {
+                        out_frame.copy_from_slice(&yd);
+                    }
                 } else {
-                    (g0 - release_step).max(0.025)
-                };
-                gate_g = g1;
-
-                for i in 0..FRAME {
-                    let ramp = g0 + (g1 - g0) * (i as f32 / FRAME as f32);
-                    let v = yd[i] * ramp;
-                    out_frame[i] = 0.95 * (v / 0.95).tanh();
+                    // Exponential dB-linear release sounds smooth and natural on word tails
+                    const COMFORT_FLOOR: f32 = 0.02;
+                    let rel_ms = p.release_ms.max(20) as f32;
+                    let decay = 0.0316_f32.powf(10.0 / rel_ms); // ~30 dB attenuation over release_ms
+                    let g1 = (g0 * decay).max(COMFORT_FLOOR);
+                    gate_g = g1;
+                    let step_ratio = if g0 > 1e-6 {
+                        (g1 / g0).powf(inv_frame)
+                    } else {
+                        1.0
+                    };
+                    let mut g = g0;
+                    for i in 0..FRAME {
+                        out_frame[i] = yd[i] * g;
+                        g *= step_ratio;
+                    }
                 }
+                limiter.process_in_place(&mut out_frame);
 
                 // 8. Before / After 8s Recording buffer
                 if live.rec_active.load(Ordering::Relaxed) {
@@ -917,9 +998,17 @@ impl AudioEngine {
 
                 // 10. Push to Monitor Output (if testing OR chime is playing)
                 let mon_on = live.monitor_on.load(Ordering::Relaxed);
+                let mg0 = prev_mon_gain;
+                let mg1 = if p.monitor_gain.is_finite() {
+                    p.monitor_gain.clamp(0.0, 2.5)
+                } else {
+                    1.0
+                };
+                prev_mon_gain = mg1;
                 if mon_on {
                     for i in 0..FRAME {
-                        mon_frame[i] = (out_frame[i] * p.monitor_gain).clamp(-1.0, 1.0);
+                        let mg = mg0 + (mg1 - mg0) * (i as f32 * inv_frame);
+                        mon_frame[i] = soft_headroom_guard(out_frame[i] * mg);
                     }
                 } else {
                     mon_frame.fill(0.0);
@@ -1112,11 +1201,17 @@ pub fn run_selftest() -> Result<String, String> {
     let mut sp = Denoiser::create(DenoiserKind::SpectralSoft)?;
     sp.process(&input, &mut output);
 
+    let mut dc = DcBlocker::new();
+    dc.process_in_place(&mut output);
+
     let mut hpf = HighPassFilter::new(80.0);
     hpf.process_in_place(&mut output);
 
     let mut comp = VoiceCompressor::new();
     comp.process_in_place(&mut output, true);
+
+    let mut limiter = PeakLimiter::new();
+    limiter.process_in_place(&mut output);
 
     Ok(format!(
         "ClearWave SELFTEST OK in {:.1} ms | DeepFilterNet3 prob={:?} | RNNoise prob={:?}",
