@@ -1,4 +1,5 @@
-use crate::dsp::{FRAME, SR};
+use crate::config::InputChannelMode;
+use crate::dsp::{StereoDownmixer, FRAME, SR};
 use crate::logger;
 use libpulse_binding::callbacks::ListResult;
 use libpulse_binding::context::{Context, FlagSet as ContextFlagSet, State as ContextState};
@@ -11,7 +12,7 @@ use libpulse_simple_binding::Simple;
 use ringbuf::traits::*;
 use ringbuf::{HeapProd, HeapRb};
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -632,10 +633,15 @@ impl Drop for PlaybackHandle {
     }
 }
 
+pub type LoopbackHandle = InputHandle;
+
 pub fn open_input_stream(
     mic_name: &str,
     mut in_prod: HeapProd<f32>,
     ultra_low: bool,
+    _low_latency_buf: bool,
+    channel_mode: Arc<AtomicU8>,
+    stream_err: Arc<AtomicBool>,
 ) -> Result<(InputHandle, u32), String> {
     let pa_dev = resolve_input_pa_name(mic_name);
     let display = mic_name.to_string();
@@ -649,54 +655,88 @@ pub fn open_input_stream(
         .name("clearwave-pa-in".to_string())
         .spawn(move || {
             let _done_guard = DoneGuard(done_bg);
-            let spec = Spec {
+            // Open 2ch when possible so Left/Right/MonoMix channel modes work on stereo/XLR interfaces
+            let spec_stereo = Spec {
+                format: Format::FLOAT32NE,
+                channels: 2,
+                rate: SR,
+            };
+            let spec_mono = Spec {
                 format: Format::FLOAT32NE,
                 channels: 1,
                 rate: SR,
             };
-            let frame_bytes = (FRAME * std::mem::size_of::<f32>()) as u32;
-            let attr = BufferAttr {
+            let frame_bytes_stereo = (FRAME * 2 * std::mem::size_of::<f32>()) as u32;
+            let attr_stereo = BufferAttr {
                 maxlength: u32::MAX,
                 tlength: u32::MAX,
                 prebuf: u32::MAX,
                 minreq: u32::MAX,
-                fragsize: frame_bytes,
+                fragsize: frame_bytes_stereo,
+            };
+            let frame_bytes_mono = (FRAME * std::mem::size_of::<f32>()) as u32;
+            let attr_mono = BufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: frame_bytes_mono,
             };
 
-            let simple = match Simple::new(
+            let (simple, ch) = match Simple::new(
                 None,
                 "ClearWave",
                 Direction::Record,
                 pa_dev.as_deref(),
                 "Microphone Input",
-                &spec,
+                &spec_stereo,
                 None,
-                Some(&attr),
+                Some(&attr_stereo),
             ) {
                 Ok(s) => {
                     let _ = init_tx.send(Ok(()));
-                    s
+                    (s, 2usize)
                 }
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("Failed to open microphone: {e}")));
-                    return;
-                }
+                Err(_) => match Simple::new(
+                    None,
+                    "ClearWave",
+                    Direction::Record,
+                    pa_dev.as_deref(),
+                    "Microphone Input",
+                    &spec_mono,
+                    None,
+                    Some(&attr_mono),
+                ) {
+                    Ok(s) => {
+                        let _ = init_tx.send(Ok(()));
+                        (s, 1usize)
+                    }
+                    Err(e) => {
+                        let _ = init_tx.send(Err(format!("Failed to open microphone: {e}")));
+                        return;
+                    }
+                },
             };
 
-            let mut raw_bytes = vec![0u8; FRAME * 4];
-            let mut samples = [0.0f32; FRAME];
+            let mut raw_bytes = vec![0u8; FRAME * ch * 4];
+            let mut raw_f32 = vec![0.0f32; FRAME * ch];
+            let mut mono_out = Vec::<f32>::with_capacity(FRAME);
+            let mut downmixer = StereoDownmixer::new();
 
             while !stop_bg.load(Ordering::Relaxed) {
                 if let Err(e) = simple.read(&mut raw_bytes) {
                     if !stop_bg.load(Ordering::Relaxed) {
                         logger::error("AUDIO", format!("Input stream error: {e}"));
+                        stream_err.store(true, Ordering::Relaxed);
                     }
                     break;
                 }
                 for (i, chunk) in raw_bytes.chunks_exact(4).enumerate() {
-                    samples[i] = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                    raw_f32[i] = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
                 }
-                let _ = in_prod.push_slice(&samples);
+                downmixer.set_mode(InputChannelMode::from_u8(channel_mode.load(Ordering::Relaxed)));
+                downmixer.downmix_f32(&raw_f32, ch, &mut mono_out);
+                let _ = in_prod.push_slice(&mono_out);
             }
         })
         .map_err(|e| format!("Failed to spawn input thread: {e}"))?;
@@ -706,7 +746,7 @@ pub fn open_input_stream(
             logger::info(
                 "AUDIO",
                 format!(
-                    "Input opened: '{}' ({SR} Hz, 1ch, F32, mode={})",
+                    "Input opened: '{}' ({SR} Hz, F32, mode={})",
                     display,
                     if ultra_low { "Ultra-Low" } else { "Balanced" }
                 ),
@@ -732,11 +772,98 @@ pub fn open_input_stream(
     }
 }
 
+/// Captures system playback loopback (`<sink>.monitor`) as AEC far-end reference on Linux.
+pub fn open_loopback_stream(
+    monitor_name: &str,
+    mut far_prod: HeapProd<f32>,
+) -> Result<LoopbackHandle, String> {
+    let pa_sink = resolve_output_pa_name(monitor_name)
+        .ok_or_else(|| format!("Monitor sink not found for AEC: '{monitor_name}'"))?;
+    let monitor_src = format!("{pa_sink}.monitor");
+    let stop = Arc::new(AtomicBool::new(false));
+    let done = Arc::new(AtomicBool::new(false));
+    let stop_bg = Arc::clone(&stop);
+    let done_bg = Arc::clone(&done);
+    let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
+
+    let handle = thread::Builder::new()
+        .name("clearwave-pa-aec".to_string())
+        .spawn(move || {
+            let _done_guard = DoneGuard(done_bg);
+            let spec = Spec {
+                format: Format::FLOAT32NE,
+                channels: 1,
+                rate: SR,
+            };
+            let frame_bytes = (FRAME * std::mem::size_of::<f32>()) as u32;
+            let attr = BufferAttr {
+                maxlength: u32::MAX,
+                tlength: u32::MAX,
+                prebuf: u32::MAX,
+                minreq: u32::MAX,
+                fragsize: frame_bytes,
+            };
+            let simple = match Simple::new(
+                None,
+                "ClearWave",
+                Direction::Record,
+                Some(&monitor_src),
+                "AEC Reference Loopback",
+                &spec,
+                None,
+                Some(&attr),
+            ) {
+                Ok(s) => {
+                    let _ = init_tx.send(Ok(()));
+                    s
+                }
+                Err(e) => {
+                    let _ = init_tx.send(Err(format!("Failed to open AEC loopback: {e}")));
+                    return;
+                }
+            };
+            let mut raw_bytes = vec![0u8; FRAME * 4];
+            let mut samples = [0.0f32; FRAME];
+            while !stop_bg.load(Ordering::Relaxed) {
+                if simple.read(&mut raw_bytes).is_err() {
+                    break;
+                }
+                for (i, chunk) in raw_bytes.chunks_exact(4).enumerate() {
+                    samples[i] = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+                }
+                let _ = far_prod.push_slice(&samples);
+            }
+        })
+        .map_err(|e| format!("Failed to spawn AEC loopback thread: {e}"))?;
+
+    match init_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Ok(())) => {
+            logger::info("AUDIO", format!("AEC reference loopback opened: '{monitor_name}'"));
+            Ok(InputHandle {
+                stop,
+                done,
+                thread: Some(handle),
+            })
+        }
+        Ok(Err(e)) => {
+            stop.store(true, Ordering::SeqCst);
+            let _ = handle.join();
+            Err(e)
+        }
+        Err(_) => {
+            stop.store(true, Ordering::SeqCst);
+            Err("Timed out opening Linux AEC loopback stream".to_string())
+        }
+    }
+}
+
 pub fn open_output_sink(
     name: &str,
     stream_desc: &str,
     prime_blocks: usize,
+    _low_latency_buf: bool,
     xrun_counter: Option<Arc<AtomicU32>>,
+    stream_err: Option<Arc<AtomicBool>>,
 ) -> Result<(OutputHandle, HeapProd<f32>, u32), String> {
     let pa_dev = resolve_output_pa_name(name);
     if !name.is_empty() && pa_dev.is_none() {
@@ -823,6 +950,9 @@ pub fn open_output_sink(
                 if let Err(e) = simple.write(&raw_bytes) {
                     if !stop_bg.load(Ordering::Relaxed) {
                         logger::error("AUDIO", format!("Output stream error: {e}"));
+                        if let Some(flag) = &stream_err {
+                            flag.store(true, Ordering::Relaxed);
+                        }
                     }
                     break;
                 }

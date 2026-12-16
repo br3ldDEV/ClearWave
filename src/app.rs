@@ -1,9 +1,12 @@
 use crate::audio::{
     audio_server_label, cleanup_platform_audio, default_input_name, default_output_name,
-    ensure_virtual_device, find_virtual_cable, has_virtual_cable, is_virtual_device_name,
-    list_input_devices, list_output_devices, AudioEngine,
+    detect_routing_feedback, ensure_virtual_device, find_virtual_cable, has_virtual_cable,
+    is_virtual_device_name, list_input_devices, list_output_devices, AudioEngine, FeedbackRisk,
 };
-use crate::config::{AppConfig, DenoiserKind, Lang, Preset};
+use crate::config::{
+    AppConfig, AppProfileRule, DenoiserKind, EqPreset, InputChannelMode, Lang, Preset,
+    PresetSettings, TalkMode,
+};
 use crate::dsp::{DB_MAX, DB_MIN};
 use crate::hotkeys::{HotkeyAction, HotkeyController};
 use crate::i18n::{text, Text};
@@ -40,16 +43,77 @@ enum UpdateUiState {
     Error(Option<ReleaseInfo>, String),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HotkeyCaptureTarget {
+    Mute,
+    Denoise,
+    Ptt,
+}
+
+#[derive(Debug, Clone)]
+enum BgEvent {
+    DevicesChanged,
+    ProcessesSnapshot(Vec<String>),
+}
+
+#[derive(Debug, Clone)]
+struct SetupWizardState {
+    step: u8,
+    calibrating_since: Option<Instant>,
+    cal_samples: Vec<f32>,
+    calibrated_floor_db: Option<f32>,
+    using_speakers: bool,
+}
+
+impl Default for SetupWizardState {
+    fn default() -> Self {
+        Self {
+            step: 0,
+            calibrating_since: None,
+            cal_samples: Vec::new(),
+            calibrated_floor_db: None,
+            using_speakers: false,
+        }
+    }
+}
+
 pub struct ClearWaveApp {
     cfg: AppConfig,
     applied_ui: UiCustomization,
     engine: AudioEngine,
     inputs: Vec<String>,
     outputs: Vec<String>,
+    preferred_mic: String,
     has_vbcable: bool,
+    voice_fx_open: bool,
     advanced_open: bool,
     customize_open: bool,
+    preset_mgr_open: bool,
     autostart: bool,
+
+    // Custom presets & JSON import/export UI state
+    new_preset_name: String,
+    import_json_buf: String,
+    preset_status: Option<(String, bool, Instant)>,
+
+    // Auto-profiles state
+    active_auto_profile: Option<(String, String)>, // (process_name, preset_name)
+    pre_auto_settings: Option<PresetSettings>,
+    new_rule_proc: String,
+    new_rule_preset: String,
+
+    // Hotkey rebinding capture
+    capturing_hotkey: Option<HotkeyCaptureTarget>,
+
+    // First-run Setup Wizard
+    wizard_open: bool,
+    wizard: SetupWizardState,
+
+    // Background Hot-Plug & Auto-Profiles watcher
+    bg_rx: Receiver<BgEvent>,
+    hotplug_flag: Arc<std::sync::atomic::AtomicBool>,
+    auto_prof_flag: Arc<std::sync::atomic::AtomicBool>,
+    last_hotplug_reconnect: Option<Instant>,
 
     // Logs & Diagnostics UI state
     logs_open: bool,
@@ -183,8 +247,50 @@ impl ClearWaveApp {
         );
 
         let (hk_tx, hk_rx) = mpsc::channel::<HotkeyAction>();
-        let hotkeys =
-            HotkeyController::new(cfg.hotkeys_enabled, hk_tx, window_wake.clone());
+        let hotkeys = HotkeyController::new(
+            cfg.hotkeys_enabled,
+            &cfg.hotkey_mute,
+            &cfg.hotkey_denoise,
+            &cfg.hotkey_ptt,
+            cfg.talk_mode,
+            Arc::clone(&engine.live.ptt_held),
+            hk_tx,
+            window_wake.clone(),
+        );
+
+        // Background watcher for USB Hot-Plug device changes & Auto-Profiles process monitoring
+        let (bg_tx, bg_rx) = mpsc::channel::<BgEvent>();
+        let hotplug_flag = Arc::new(std::sync::atomic::AtomicBool::new(cfg.hotplug_enabled));
+        let auto_prof_flag = Arc::new(std::sync::atomic::AtomicBool::new(cfg.auto_profiles_enabled));
+        {
+            let hp_flag = Arc::clone(&hotplug_flag);
+            let ap_flag = Arc::clone(&auto_prof_flag);
+            let stream_err = Arc::clone(&engine.live.stream_error_flag);
+            let bg_wake = window_wake.clone();
+            let mut last_in = inputs.clone();
+            let mut last_out = outputs.clone();
+            let _ = std::thread::Builder::new()
+                .name("clearwave-bg-watch".to_string())
+                .spawn(move || loop {
+                    std::thread::sleep(Duration::from_secs(3));
+                    if hp_flag.load(Ordering::Relaxed) {
+                        let cur_in = list_input_devices();
+                        let cur_out = list_output_devices();
+                        let broken = stream_err.load(Ordering::Relaxed);
+                        if broken || cur_in != last_in || cur_out != last_out {
+                            last_in = cur_in;
+                            last_out = cur_out;
+                            let _ = bg_tx.send(BgEvent::DevicesChanged);
+                            bg_wake.wake_from_bg();
+                        }
+                    }
+                    if ap_flag.load(Ordering::Relaxed) {
+                        let procs = platform::list_running_process_names();
+                        let _ = bg_tx.send(BgEvent::ProcessesSnapshot(procs));
+                        bg_wake.wake_from_bg();
+                    }
+                });
+        }
 
         let (update_tx, update_rx) = mpsc::channel::<UpdateEvent>();
         let update_state = if cfg.auto_check_updates {
@@ -218,6 +324,8 @@ impl ClearWaveApp {
             }
         }
 
+        let preferred_mic = cfg.mic.clone();
+        let wizard_open = !cfg.wizard_completed && !start_in_tray;
         let autostart = platform::autostart_get();
         Self {
             cfg,
@@ -225,10 +333,27 @@ impl ClearWaveApp {
             engine,
             inputs,
             outputs,
+            preferred_mic,
             has_vbcable,
+            voice_fx_open: false,
             advanced_open: false,
             customize_open: false,
+            preset_mgr_open: false,
             autostart,
+            new_preset_name: String::new(),
+            import_json_buf: String::new(),
+            preset_status: None,
+            active_auto_profile: None,
+            pre_auto_settings: None,
+            new_rule_proc: String::new(),
+            new_rule_preset: "calls".to_string(),
+            capturing_hotkey: None,
+            wizard_open,
+            wizard: SetupWizardState::default(),
+            bg_rx,
+            hotplug_flag,
+            auto_prof_flag,
+            last_hotplug_reconnect: None,
             logs_open: false,
             log_filter: LogFilter::All,
             debug_logs: logger::is_debug_enabled(),
@@ -275,7 +400,10 @@ impl ClearWaveApp {
         self.inputs = list_input_devices();
         self.outputs = list_output_devices();
         self.has_vbcable = has_virtual_cable(&self.outputs);
-        if !self.inputs.contains(&self.cfg.mic) {
+        // If user's preferred mic reconnected via USB hot-plug, switch back to it automatically!
+        if !self.preferred_mic.is_empty() && self.inputs.contains(&self.preferred_mic) {
+            self.cfg.mic = self.preferred_mic.clone();
+        } else if !self.inputs.contains(&self.cfg.mic) {
             self.cfg.mic = default_input_name()
                 .or_else(|| self.inputs.first().cloned())
                 .unwrap_or_default();
@@ -295,6 +423,23 @@ impl ClearWaveApp {
         }
         self.cfg.save();
         self.restart_audio();
+    }
+
+    fn apply_named_preset_live(&mut self, name: &str) {
+        let prev_ll = self.cfg.ultra_low_latency;
+        let prev_aec = self.cfg.aec_enabled;
+        let prev_tm = self.cfg.talk_mode;
+        if self.cfg.apply_named_preset(name) {
+            if prev_tm != self.cfg.talk_mode {
+                self.sync_hotkeys();
+            }
+            if prev_ll != self.cfg.ultra_low_latency || prev_aec != self.cfg.aec_enabled {
+                self.cfg.save();
+                self.restart_audio();
+            } else {
+                self.sync_params();
+            }
+        }
     }
 
     fn sync_params(&self) {
@@ -331,7 +476,13 @@ impl ClearWaveApp {
     }
 
     fn sync_hotkeys(&mut self) {
-        self.hotkeys.set_enabled(self.cfg.hotkeys_enabled);
+        self.hotkeys.rebind(
+            self.cfg.hotkeys_enabled,
+            &self.cfg.hotkey_mute,
+            &self.cfg.hotkey_denoise,
+            &self.cfg.hotkey_ptt,
+            self.cfg.talk_mode,
+        );
     }
 
     fn update_tray_icon(&mut self) {
@@ -439,6 +590,109 @@ impl ClearWaveApp {
             match act {
                 HotkeyAction::ToggleMute => self.toggle_mute(),
                 HotkeyAction::ToggleDenoise => self.toggle_denoise(),
+            }
+        }
+        while let Ok(ev) = self.bg_rx.try_recv() {
+            match ev {
+                BgEvent::DevicesChanged => {
+                    if self.cfg.hotplug_enabled {
+                        let can_reconnect = self
+                            .last_hotplug_reconnect
+                            .map(|t| t.elapsed() >= Duration::from_secs(2))
+                            .unwrap_or(true);
+                        if can_reconnect {
+                            let stream_err =
+                                self.engine.live.stream_error_flag.load(Ordering::Relaxed);
+                            let cur_in = list_input_devices();
+                            let cur_out = list_output_devices();
+                            let pref_returned = !self.preferred_mic.is_empty()
+                                && self.cfg.mic != self.preferred_mic
+                                && cur_in.contains(&self.preferred_mic);
+                            let active_missing = !self.cfg.mic.is_empty()
+                                && !cur_in.contains(&self.cfg.mic)
+                                || (self.cfg.output != "__none__"
+                                    && !self.cfg.output.is_empty()
+                                    && !cur_out.contains(&self.cfg.output));
+                            if stream_err || pref_returned || active_missing {
+                                logger::info(
+                                    "AUDIO",
+                                    format!(
+                                        "Hot-plug device event (err={stream_err}, returned={pref_returned}, missing={active_missing}) -> reconnecting"
+                                    ),
+                                );
+                                self.last_hotplug_reconnect = Some(Instant::now());
+                                self.refresh_devices();
+                            } else {
+                                self.inputs = cur_in;
+                                self.outputs = cur_out;
+                                self.has_vbcable = has_virtual_cable(&self.outputs);
+                            }
+                        }
+                    }
+                }
+                BgEvent::ProcessesSnapshot(procs) => {
+                    if self.cfg.auto_profiles_enabled {
+                        let matched = self.cfg.app_profile_rules.iter().find_map(|rule| {
+                            if !rule.enabled || rule.process_name.trim().is_empty() {
+                                return None;
+                            }
+                            let needle = rule
+                                .process_name
+                                .trim()
+                                .to_lowercase()
+                                .trim_end_matches(".exe")
+                                .to_string();
+                            if procs.iter().any(|p| p == &needle || p.contains(&needle)) {
+                                Some((rule.process_name.clone(), rule.preset_name.clone()))
+                            } else {
+                                None
+                            }
+                        });
+                        if matched != self.active_auto_profile {
+                            match matched {
+                                Some((proc_name, preset_name)) => {
+                                    if self.pre_auto_settings.is_none() {
+                                        self.pre_auto_settings =
+                                            Some(PresetSettings::from(&self.cfg));
+                                    }
+                                    logger::info(
+                                        "APP",
+                                        format!(
+                                            "Auto-Profile matched '{proc_name}' -> preset '{preset_name}'"
+                                        ),
+                                    );
+                                    self.active_auto_profile =
+                                        Some((proc_name, preset_name.clone()));
+                                    self.apply_named_preset_live(&preset_name);
+                                }
+                                None => {
+                                    logger::info(
+                                        "APP",
+                                        "Auto-Profile app exited -> restoring previous settings",
+                                    );
+                                    self.active_auto_profile = None;
+                                    if let Some(prev) = self.pre_auto_settings.take() {
+                                        let prev_ll = self.cfg.ultra_low_latency;
+                                        let prev_aec = self.cfg.aec_enabled;
+                                        let prev_tm = self.cfg.talk_mode;
+                                        self.cfg.apply_preset_settings(&prev);
+                                        if prev_tm != self.cfg.talk_mode {
+                                            self.sync_hotkeys();
+                                        }
+                                        if prev_ll != self.cfg.ultra_low_latency
+                                            || prev_aec != self.cfg.aec_enabled
+                                        {
+                                            self.cfg.save();
+                                            self.restart_audio();
+                                        } else {
+                                            self.sync_params();
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
             }
         }
         while let Ok(cmd) = self.tray_rx.try_recv() {
@@ -687,6 +941,49 @@ impl eframe::App for ClearWaveApp {
                     });
             });
 
+        // Handle interactive hotkey capture if active
+        if let Some(target) = self.capturing_hotkey {
+            if let Some(captured) = capture_egui_hotkey(ctx) {
+                match captured {
+                    CapturedHotkey::Cancel => {
+                        self.capturing_hotkey = None;
+                    }
+                    CapturedHotkey::Bound(spec) => {
+                        match target {
+                            HotkeyCaptureTarget::Mute => self.cfg.hotkey_mute = spec,
+                            HotkeyCaptureTarget::Denoise => self.cfg.hotkey_denoise = spec,
+                            HotkeyCaptureTarget::Ptt => self.cfg.hotkey_ptt = spec,
+                        }
+                        self.capturing_hotkey = None;
+                        self.sync_hotkeys();
+                        self.cfg.save();
+                    }
+                }
+            }
+        }
+
+        // Update Setup Wizard 3-second room noise calibration if active
+        if let Some(since) = self.wizard.calibrating_since {
+            let raw_db = self.engine.live.raw_level_db();
+            if raw_db.is_finite() {
+                self.wizard.cal_samples.push(raw_db);
+            }
+            if since.elapsed() >= Duration::from_secs(3) {
+                self.wizard.calibrating_since = None;
+                if !self.wizard.cal_samples.is_empty() {
+                    let sum: f32 = self.wizard.cal_samples.iter().copied().sum();
+                    let avg = sum / self.wizard.cal_samples.len() as f32;
+                    let rec_thresh = (avg + 8.0).clamp(-65.0, -25.0).round();
+                    self.wizard.calibrated_floor_db = Some(avg);
+                    self.cfg.threshold_db = rec_thresh;
+                    if avg > -45.0 {
+                        self.cfg.dereverb = self.cfg.dereverb.max(0.25);
+                    }
+                    self.sync_params();
+                }
+            }
+        }
+
         // ── FLOATING LOG VIEWER & DIAGNOSTICS WINDOW ──
         if self.logs_open {
             self.render_logs_window(ctx, &pal, t, active_engine, latency_ms);
@@ -695,6 +992,11 @@ impl eframe::App for ClearWaveApp {
         // ── FLOATING UPDATE RELEASE NOTES MODAL ──
         if self.update_notes_open {
             self.render_update_notes_window(ctx, &pal, t);
+        }
+
+        // ── INTERACTIVE FIRST-RUN SETUP WIZARD MODAL ──
+        if self.wizard_open {
+            self.render_wizard_window(ctx, &pal, t, level_db);
         }
 
         // Keep smooth animation only while visible and not transitioning to hidden/quitting
@@ -739,10 +1041,32 @@ impl ClearWaveApp {
                         .strong()
                         .color(pal.text),
                 );
+                let ptt_open = self.engine.live.ptt_open.load(Ordering::Relaxed);
                 let (badge_txt, badge_col) = if muted {
                     (
                         format!("● {} • {}", t.muted_badge, active_engine.short_name()),
                         pal.red,
+                    )
+                } else if self.cfg.talk_mode == TalkMode::PushToTalk {
+                    (
+                        format!(
+                            "● {} • ~{:.0} ms",
+                            if ptt_open {
+                                t.ptt_active_badge
+                            } else {
+                                t.ptt_standby_badge
+                            },
+                            latency_ms
+                        ),
+                        if ptt_open { pal.green } else { pal.gold },
+                    )
+                } else if let Some((ref proc_name, ref preset_name)) = self.active_auto_profile {
+                    (
+                        format!(
+                            "● {} • Auto: {proc_name} → {preset_name}",
+                            active_engine.short_name()
+                        ),
+                        pal.accent,
                     )
                 } else {
                     (
@@ -847,7 +1171,12 @@ impl ClearWaveApp {
             ui.add_space(gap_y);
         }
 
-        // ── 2. LIVE VISUALIZER + THRESHOLD BAR ──
+        // ── FEEDBACK LOOP GUARD BANNER ──
+        if self.render_feedback_banner(ui, content_w, pal, t) {
+            ui.add_space(gap_y);
+        }
+
+        // ── 2. LIVE VISUALIZER + THRESHOLD BAR + LIVE NR/GR TELEMETRY ──
         card_box(ui, content_w, pal, compact, false, |ui, inner_w| {
             draw_visualizer(
                 ui,
@@ -875,6 +1204,22 @@ impl ClearWaveApp {
             ) {
                 self.sync_params();
             }
+            ui.add_space(if compact { 3.0 } else { 5.0 });
+            draw_dsp_telemetry_strip(
+                ui,
+                inner_w,
+                t.nr_meter_lbl,
+                self.engine.live.nr_db(),
+                self.cfg.denoise,
+                self.engine.live.comp_gr_db(),
+                self.cfg.compressor_enabled,
+                self.engine.live.deesser_gr_db(),
+                self.cfg.deesser_enabled,
+                self.engine.live.aec_erle_db(),
+                self.engine.live.aec_active.load(Ordering::Relaxed),
+                self.engine.live.limiter_active.load(Ordering::Relaxed),
+                pal,
+            );
         });
 
         ui.add_space(gap_y);
@@ -892,13 +1237,23 @@ impl ClearWaveApp {
             let w_mute = ((content_w - gap) * 0.62).max(100.0);
             let w_test = (content_w - gap - w_mute).max(70.0);
 
-            let (m_txt, m_fill, m_fg) = if muted {
-                (t.muted, pal.red, crate::theme::contrasting_text(pal.red))
+            let mute_caption = if muted {
+                t.muted.to_string()
+            } else if self.cfg.hotkeys_enabled && !self.cfg.hotkey_mute.is_empty() {
+                format!("{} ({})", t.mute, self.cfg.hotkey_mute)
             } else {
-                (t.mute, pal.input_bg, pal.text)
+                t.mute.to_string()
+            };
+            let (m_fill, m_fg) = if muted {
+                (pal.red, crate::theme::contrasting_text(pal.red))
+            } else {
+                (pal.input_bg, pal.text)
             };
             let m_btn = egui::Button::new(
-                egui::RichText::new(m_txt).size(13.0).strong().color(m_fg),
+                egui::RichText::new(mute_caption)
+                    .size(13.0)
+                    .strong()
+                    .color(m_fg),
             )
             .fill(m_fill)
             .stroke(Stroke::new(1.0_f32, if muted { pal.red } else { pal.border }))
@@ -927,12 +1282,13 @@ impl ClearWaveApp {
 
         ui.add_space(gap_y);
 
-        // ── 4. PRESETS STRIP (optional via customization) ──
+        // ── 4. PRESETS STRIP + CUSTOM PRESETS MANAGER ──
         if self.cfg.ui.show_presets {
             let ph = if compact { 25.0 } else { 28.0 };
             bounded_row(ui, content_w, ph, |ui| {
                 let gap = ui.spacing().item_spacing.x;
-                let pw = ((content_w - 2.0 * gap) / 3.0).max(60.0);
+                let add_w = 28.0;
+                let pw = ((content_w - add_w - 3.0 * gap) / 3.0).max(52.0);
                 for (preset, label) in [
                     (Preset::Calls, t.preset_calls),
                     (Preset::Gaming, t.preset_gaming),
@@ -945,17 +1301,42 @@ impl ClearWaveApp {
                     .stroke(Stroke::new(1.0_f32, pal.border))
                     .corner_radius(CornerRadius::same(pal.btn_radius));
                     if ui.add_sized([pw, ph], btn).clicked() {
-                        let prev_ll = self.cfg.ultra_low_latency;
-                        self.cfg.apply_preset(preset);
-                        if prev_ll != self.cfg.ultra_low_latency {
-                            self.cfg.save();
-                            self.restart_audio();
-                        } else {
-                            self.sync_params();
-                        }
+                        self.apply_named_preset_live(preset.id());
                     }
                 }
+                if small_btn(ui, "+", add_w, pal, self.preset_mgr_open)
+                    .on_hover_text(t.preset_save_btn)
+                    .clicked()
+                {
+                    self.preset_mgr_open = !self.preset_mgr_open;
+                }
             });
+            if !self.cfg.custom_presets.is_empty() {
+                ui.add_space(4.0);
+                let mut apply_custom: Option<String> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for cp in &self.cfg.custom_presets {
+                        let btn = egui::Button::new(
+                            egui::RichText::new(format!("★ {}", truncate(&cp.name, 18)))
+                                .size(11.0)
+                                .color(pal.text),
+                        )
+                        .fill(pal.card)
+                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                        .corner_radius(CornerRadius::same(pal.small_radius));
+                        if ui.add(btn).clicked() {
+                            apply_custom = Some(cp.name.clone());
+                        }
+                    }
+                });
+                if let Some(name) = apply_custom {
+                    self.apply_named_preset_live(&name);
+                }
+            }
+            if self.preset_mgr_open {
+                ui.add_space(4.0);
+                self.render_preset_manager(ui, ctx, content_w, pal, t);
+            }
             ui.add_space(gap_y);
         }
 
@@ -1019,6 +1400,33 @@ impl ClearWaveApp {
                         .changed()
                     {
                         self.cfg.denoise_mix = pct / 100.0;
+                        changed = true;
+                    }
+                });
+            });
+
+            ui.add_space(4.0);
+            bounded_row(ui, inner_w, 22.0, |ui| {
+                ui.label(
+                    egui::RichText::new(format!(
+                        "{}  {:.0}%",
+                        t.dereverb_label,
+                        self.cfg.dereverb * 100.0
+                    ))
+                    .size(12.0)
+                    .color(pal.muted_txt),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let mut pct = (self.cfg.dereverb * 100.0).round();
+                    if ui
+                        .add(
+                            egui::Slider::new(&mut pct, 0.0..=100.0)
+                                .show_value(false)
+                                .trailing_fill(true),
+                        )
+                        .changed()
+                    {
+                        self.cfg.dereverb = pct / 100.0;
                         changed = true;
                     }
                 });
@@ -1136,6 +1544,43 @@ impl ClearWaveApp {
 
         ui.add_space(gap_y);
 
+        // ── 6b. COLLAPSIBLE VOICE FX (EQ, DE-ESSER, AEC, CHANNEL/PHASE) ──
+        let fx_arrow = if self.voice_fx_open { "▾" } else { "▸" };
+        let fx_active_count = usize::from(self.cfg.eq_enabled)
+            + usize::from(self.cfg.deesser_enabled)
+            + usize::from(self.cfg.aec_enabled)
+            + usize::from(
+                self.cfg.input_channel_mode != InputChannelMode::Auto || self.cfg.phase_invert,
+            );
+        let fx_title = if fx_active_count > 0 {
+            format!("{fx_arrow} {} ({fx_active_count})", t.voice_fx_section)
+        } else {
+            format!("{fx_arrow} {}", t.voice_fx_section)
+        };
+        if ui
+            .add(
+                egui::Button::new(
+                    egui::RichText::new(fx_title)
+                        .size(12.5)
+                        .color(if fx_active_count > 0 {
+                            pal.accent
+                        } else {
+                            pal.muted_txt
+                        }),
+                )
+                .fill(Color32::TRANSPARENT),
+            )
+            .clicked()
+        {
+            self.voice_fx_open = !self.voice_fx_open;
+        }
+        if self.voice_fx_open {
+            ui.add_space(4.0);
+            self.render_voice_fx_section(ui, content_w, pal, t);
+        }
+
+        ui.add_space(gap_y);
+
         // ── 7. DEVICES CARD ──
         card_box(ui, content_w, pal, compact, false, |ui, inner_w| {
             let mut dev_changed = false;
@@ -1151,6 +1596,7 @@ impl ClearWaveApp {
                     .show_ui(ui, |ui| {
                         for d in &self.inputs {
                             if ui.selectable_value(&mut self.cfg.mic, d.clone(), d).changed() {
+                                self.preferred_mic = self.cfg.mic.clone();
                                 dev_changed = true;
                             }
                         }
@@ -1321,6 +1767,304 @@ impl ClearWaveApp {
                     self.sync_hotkeys();
                     changed = true;
                 }
+
+                // ── Customizable Hotkeys & Push-to-Talk / Push-to-Mute ──
+                ui.add_space(4.0);
+                bounded_row(ui, inner_w, 24.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(t.talk_mode_label)
+                            .size(11.5)
+                            .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        for &tm in TalkMode::ALL.iter().rev() {
+                            let sel = self.cfg.talk_mode == tm;
+                            if seg_pill(ui, tm.label(self.cfg.lang), sel, pal).clicked() {
+                                self.cfg.talk_mode = tm;
+                                self.sync_hotkeys();
+                                changed = true;
+                            }
+                        }
+                    });
+                });
+
+                ui.add_space(3.0);
+                for (target, lbl, cur_val) in [
+                    (
+                        HotkeyCaptureTarget::Mute,
+                        t.hotkey_mute_lbl,
+                        self.cfg.hotkey_mute.clone(),
+                    ),
+                    (
+                        HotkeyCaptureTarget::Denoise,
+                        t.hotkey_denoise_lbl,
+                        self.cfg.hotkey_denoise.clone(),
+                    ),
+                    (
+                        HotkeyCaptureTarget::Ptt,
+                        t.hotkey_ptt_lbl,
+                        self.cfg.hotkey_ptt.clone(),
+                    ),
+                ] {
+                    if target == HotkeyCaptureTarget::Ptt
+                        && self.cfg.talk_mode == TalkMode::VoiceActivity
+                    {
+                        continue;
+                    }
+                    bounded_row(ui, inner_w, 24.0, |ui| {
+                        ui.label(egui::RichText::new(lbl).size(11.5).color(pal.muted_txt));
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let is_cap = self.capturing_hotkey == Some(target);
+                            let btn_txt = if is_cap {
+                                t.hotkey_press_key.to_string()
+                            } else if cur_val.is_empty() {
+                                "—".to_string()
+                            } else {
+                                cur_val
+                            };
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(btn_txt)
+                                            .size(11.0)
+                                            .color(if is_cap {
+                                                pal.accent_text
+                                            } else {
+                                                pal.text
+                                            }),
+                                    )
+                                    .fill(if is_cap { pal.accent } else { pal.input_bg })
+                                    .stroke(Stroke::new(
+                                        1.0_f32,
+                                        if is_cap { pal.accent } else { pal.border },
+                                    ))
+                                    .corner_radius(CornerRadius::same(pal.small_radius)),
+                                )
+                                .clicked()
+                            {
+                                self.capturing_hotkey = if is_cap { None } else { Some(target) };
+                            }
+                            #[cfg(windows)]
+                            if target == HotkeyCaptureTarget::Ptt {
+                                for mkey in ["Mouse5", "Mouse4"] {
+                                    let sel = self.cfg.hotkey_ptt.eq_ignore_ascii_case(mkey);
+                                    if seg_pill(ui, mkey, sel, pal).clicked() {
+                                        self.cfg.hotkey_ptt = mkey.to_string();
+                                        self.capturing_hotkey = None;
+                                        self.sync_hotkeys();
+                                        changed = true;
+                                    }
+                                }
+                            }
+                        });
+                    });
+                }
+
+                if self.cfg.talk_mode == TalkMode::PushToTalk {
+                    bounded_row(ui, inner_w, 22.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{}  {} ms",
+                                t.ptt_delay_lbl, self.cfg.ptt_release_delay_ms
+                            ))
+                            .size(11.5)
+                            .color(pal.muted_txt),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(&mut self.cfg.ptt_release_delay_ms, 0..=600)
+                                        .step_by(25.0)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                        });
+                    });
+                }
+
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(t.hotkey_reset)
+                                    .size(10.5)
+                                    .color(pal.muted_txt),
+                            )
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(pal.small_radius)),
+                        )
+                        .clicked()
+                    {
+                        self.cfg.hotkey_mute = "Ctrl+Shift+M".to_string();
+                        self.cfg.hotkey_denoise = "Ctrl+Shift+N".to_string();
+                        self.cfg.hotkey_ptt = "F9".to_string();
+                        self.capturing_hotkey = None;
+                        self.sync_hotkeys();
+                        changed = true;
+                    }
+                });
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // ── Auto-Profiles by Running Application ──
+                ui.horizontal(|ui| {
+                    ui.label(
+                        egui::RichText::new(t.auto_profiles_section)
+                            .size(12.0)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    if let Some((ref proc_name, ref preset_name)) = self.active_auto_profile {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "• {}: {proc_name} → {preset_name}",
+                                t.auto_profiles_active
+                            ))
+                            .size(11.0)
+                            .color(pal.green),
+                        );
+                    }
+                });
+                if ui
+                    .checkbox(&mut self.cfg.auto_profiles_enabled, t.auto_profiles_enable)
+                    .changed()
+                {
+                    self.auto_prof_flag
+                        .store(self.cfg.auto_profiles_enabled, Ordering::Relaxed);
+                    if !self.cfg.auto_profiles_enabled {
+                        self.active_auto_profile = None;
+                        self.pre_auto_settings = None;
+                    }
+                    changed = true;
+                }
+                if self.cfg.auto_profiles_enabled {
+                    let mut remove_idx: Option<usize> = None;
+                    let mut preset_choices: Vec<String> = vec![
+                        "calls".to_string(),
+                        "gaming".to_string(),
+                        "stream".to_string(),
+                    ];
+                    for cp in &self.cfg.custom_presets {
+                        preset_choices.push(cp.name.clone());
+                    }
+
+                    for (idx, rule) in self.cfg.app_profile_rules.iter_mut().enumerate() {
+                        bounded_row(ui, inner_w, 22.0, |ui| {
+                            if ui.checkbox(&mut rule.enabled, "").changed() {
+                                changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} → {}",
+                                    truncate(&rule.process_name, 16),
+                                    truncate(&rule.preset_name, 14)
+                                ))
+                                .size(11.5)
+                                .color(if rule.enabled { pal.text } else { pal.muted_txt }),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    if ui
+                                        .add(
+                                            egui::Button::new(
+                                                egui::RichText::new("✕")
+                                                    .size(10.5)
+                                                    .color(pal.muted_txt),
+                                            )
+                                            .fill(Color32::TRANSPARENT),
+                                        )
+                                        .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                },
+                            );
+                        });
+                    }
+                    if let Some(i) = remove_idx {
+                        self.cfg.app_profile_rules.remove(i);
+                        changed = true;
+                    }
+
+                    ui.add_space(3.0);
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut self.new_rule_proc)
+                                .desired_width(110.0)
+                                .hint_text(t.auto_profiles_proc_hint),
+                        );
+                        egui::ComboBox::from_id_salt("new_rule_preset_cb")
+                            .width(92.0)
+                            .selected_text(&self.new_rule_preset)
+                            .show_ui(ui, |ui| {
+                                for pc in &preset_choices {
+                                    ui.selectable_value(
+                                        &mut self.new_rule_preset,
+                                        pc.clone(),
+                                        pc,
+                                    );
+                                }
+                            });
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(t.auto_profiles_add)
+                                        .size(11.0)
+                                        .color(pal.accent_text),
+                                )
+                                .fill(pal.accent)
+                                .corner_radius(CornerRadius::same(pal.small_radius)),
+                            )
+                            .clicked()
+                            && !self.new_rule_proc.trim().is_empty()
+                        {
+                            self.cfg.app_profile_rules.push(AppProfileRule {
+                                process_name: self.new_rule_proc.trim().to_string(),
+                                preset_name: self.new_rule_preset.clone(),
+                                enabled: true,
+                            });
+                            self.new_rule_proc.clear();
+                            changed = true;
+                        }
+                    });
+                }
+
+                ui.add_space(6.0);
+                ui.separator();
+                ui.add_space(4.0);
+
+                // ── Stability, Hot-Plug, WASAPI Low-Latency & Feedback Guard ──
+                let mut restart_audio_needed = false;
+                #[cfg(not(target_os = "linux"))]
+                if ui
+                    .checkbox(&mut self.cfg.wasapi_low_latency, t.wasapi_low_lat)
+                    .changed()
+                {
+                    restart_audio_needed = true;
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.cfg.hotplug_enabled, t.hotplug_auto)
+                    .changed()
+                {
+                    self.hotplug_flag
+                        .store(self.cfg.hotplug_enabled, Ordering::Relaxed);
+                    changed = true;
+                }
+                if ui
+                    .checkbox(&mut self.cfg.feedback_auto_mute, t.feedback_auto_mute)
+                    .changed()
+                {
+                    changed = true;
+                }
                 let tray_ok = self.tray.is_available();
                 let close_resp = ui
                     .add_enabled(
@@ -1365,6 +2109,26 @@ impl ClearWaveApp {
                         .clicked()
                     {
                         self.logs_open = !self.logs_open;
+                    }
+
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(format!("✦ {}", t.wizard_btn))
+                                    .size(12.0)
+                                    .color(pal.text),
+                            )
+                            .fill(pal.input_bg)
+                            .stroke(Stroke::new(1.0_f32, pal.border))
+                            .corner_radius(CornerRadius::same(pal.small_radius)),
+                        )
+                        .clicked()
+                    {
+                        self.wizard = SetupWizardState {
+                            using_speakers: self.cfg.aec_enabled,
+                            ..Default::default()
+                        };
+                        self.wizard_open = true;
                     }
 
                     let checking = matches!(
@@ -1517,7 +2281,10 @@ impl ClearWaveApp {
                     ui.label(egui::RichText::new(t.saved_to).size(11.0).color(pal.green));
                 }
 
-                if changed {
+                if restart_audio_needed {
+                    self.cfg.save();
+                    self.restart_audio();
+                } else if changed {
                     self.sync_params();
                 }
             });
@@ -1527,6 +2294,876 @@ impl ClearWaveApp {
             ui.add_space(6.0);
             ui.label(egui::RichText::new(err_msg).size(11.5).color(pal.red));
         }
+    }
+
+    /// Renders Feedback Loop Guard warning banner if routing loop or acoustic howling is active.
+    fn render_feedback_banner(
+        &mut self,
+        ui: &mut egui::Ui,
+        content_w: f32,
+        pal: &Palette,
+        t: &Text,
+    ) -> bool {
+        let routing_risk =
+            detect_routing_feedback(&self.cfg.mic, &self.cfg.output, &self.cfg.monitor);
+        let live_howling = self.engine.live.feedback_detected.load(Ordering::Relaxed);
+        if routing_risk.is_none() && !live_howling {
+            return false;
+        }
+        let msg = match routing_risk {
+            Some(FeedbackRisk::VirtualCableLoop) => t.fb_loop_warn,
+            Some(FeedbackRisk::OutputEqualsMonitor) => t.fb_out_mon_warn,
+            None => t.fb_howling_warn,
+        };
+        egui::Frame::NONE
+            .fill(pal.warn_bg)
+            .stroke(Stroke::new(1.2_f32, pal.red))
+            .corner_radius(CornerRadius::same(pal.card_radius))
+            .inner_margin(egui::Margin::symmetric(10, 8))
+            .show(ui, |ui| {
+                let inner_w = (content_w - 20.0).max(160.0);
+                ui.set_min_width(inner_w);
+                ui.set_max_width(inner_w);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        egui::RichText::new(format!("⚠ {msg}"))
+                            .size(11.5)
+                            .strong()
+                            .color(pal.red),
+                    );
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(t.fb_fix_btn)
+                                    .size(11.0)
+                                    .strong()
+                                    .color(crate::theme::contrasting_text(pal.red)),
+                            )
+                            .fill(pal.red)
+                            .corner_radius(CornerRadius::same(pal.small_radius)),
+                        )
+                        .clicked()
+                    {
+                        match routing_risk {
+                            Some(FeedbackRisk::VirtualCableLoop) => {
+                                if let Some(real_mic) = self
+                                    .inputs
+                                    .iter()
+                                    .find(|m| !m.to_lowercase().contains("cable output"))
+                                    .cloned()
+                                {
+                                    self.cfg.mic = real_mic.clone();
+                                    self.preferred_mic = real_mic;
+                                } else {
+                                    self.cfg.output = "__none__".to_string();
+                                }
+                                self.engine.live.set_muted(false, false);
+                                self.cfg.save();
+                                self.restart_audio();
+                            }
+                            Some(FeedbackRisk::OutputEqualsMonitor) => {
+                                self.cfg.output = find_virtual_cable(&self.outputs)
+                                    .unwrap_or_else(|| "__none__".to_string());
+                                self.cfg.save();
+                                self.restart_audio();
+                            }
+                            None => {
+                                self.engine.live.monitor_on.store(false, Ordering::Relaxed);
+                                self.engine
+                                    .live
+                                    .feedback_detected
+                                    .store(false, Ordering::Relaxed);
+                            }
+                        }
+                    }
+                    if live_howling && routing_risk.is_none() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(t.fb_dismiss_btn)
+                                        .size(11.0)
+                                        .color(pal.muted_txt),
+                                )
+                                .fill(pal.input_bg)
+                                .corner_radius(CornerRadius::same(pal.small_radius)),
+                            )
+                            .clicked()
+                        {
+                            self.engine
+                                .live
+                                .feedback_detected
+                                .store(false, Ordering::Relaxed);
+                        }
+                    }
+                });
+            });
+        true
+    }
+
+    /// Renders inline Custom Preset Manager (Save / Delete / Export JSON / Import JSON).
+    fn render_preset_manager(
+        &mut self,
+        ui: &mut egui::Ui,
+        ctx: &egui::Context,
+        content_w: f32,
+        pal: &Palette,
+        t: &Text,
+    ) {
+        card_box(ui, content_w, pal, self.cfg.ui.compact_mode, true, |ui, inner_w| {
+            bounded_row(ui, inner_w, 24.0, |ui| {
+                let edit_w = (inner_w - 86.0).max(100.0);
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.new_preset_name)
+                        .desired_width(edit_w)
+                        .hint_text(t.preset_save_placeholder),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(t.preset_save_btn)
+                                .size(11.5)
+                                .strong()
+                                .color(pal.accent_text),
+                        )
+                        .fill(pal.accent)
+                        .corner_radius(CornerRadius::same(pal.small_radius)),
+                    )
+                    .clicked()
+                    && !self.new_preset_name.trim().is_empty()
+                {
+                    let name = self.new_preset_name.trim().to_string();
+                    self.cfg.save_custom_preset(name);
+                    self.new_preset_name.clear();
+                    self.cfg.save();
+                }
+            });
+
+            if !self.cfg.custom_presets.is_empty() {
+                ui.add_space(4.0);
+                let mut del_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    for (i, cp) in self.cfg.custom_presets.iter().enumerate() {
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(format!("✕ {}", truncate(&cp.name, 14)))
+                                        .size(10.5)
+                                        .color(pal.muted_txt),
+                                )
+                                .fill(pal.input_bg)
+                                .stroke(Stroke::new(1.0_f32, pal.border))
+                                .corner_radius(CornerRadius::same(pal.small_radius)),
+                            )
+                            .clicked()
+                        {
+                            del_idx = Some(i);
+                        }
+                    }
+                });
+                if let Some(i) = del_idx {
+                    self.cfg.custom_presets.remove(i);
+                    self.cfg.save();
+                }
+            }
+
+            ui.add_space(6.0);
+            ui.horizontal_wrapped(|ui| {
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(t.preset_export_btn)
+                                .size(11.0)
+                                .color(pal.text),
+                        )
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(pal.small_radius)),
+                    )
+                    .clicked()
+                {
+                    let name = if self.new_preset_name.trim().is_empty() {
+                        "ClearWave Preset"
+                    } else {
+                        self.new_preset_name.trim()
+                    };
+                    if let Ok(json) = self.cfg.export_current_preset_json(name) {
+                        ctx.copy_text(json);
+                        self.preset_status = Some((
+                            t.preset_exported_msg.to_string(),
+                            true,
+                            Instant::now() + Duration::from_secs(3),
+                        ));
+                    }
+                }
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.import_json_buf)
+                        .desired_width((inner_w - 195.0).max(90.0))
+                        .hint_text("{...JSON...}"),
+                );
+                if ui
+                    .add(
+                        egui::Button::new(
+                            egui::RichText::new(t.preset_import_btn)
+                                .size(11.0)
+                                .color(pal.text),
+                        )
+                        .fill(pal.input_bg)
+                        .stroke(Stroke::new(1.0_f32, pal.border))
+                        .corner_radius(CornerRadius::same(pal.small_radius)),
+                    )
+                    .clicked()
+                {
+                    match self.cfg.import_preset_json(&self.import_json_buf) {
+                        Ok(name) => {
+                            self.import_json_buf.clear();
+                            self.sync_params();
+                            self.preset_status = Some((
+                                format!("{} ({name})", t.preset_imported_msg),
+                                true,
+                                Instant::now() + Duration::from_secs(3),
+                            ));
+                        }
+                        Err(e) => {
+                            self.preset_status =
+                                Some((e, false, Instant::now() + Duration::from_secs(3)));
+                        }
+                    }
+                }
+            });
+
+            if let Some((ref msg, ok, until)) = self.preset_status {
+                if Instant::now() < until {
+                    ui.add_space(3.0);
+                    ui.label(
+                        egui::RichText::new(msg)
+                            .size(10.5)
+                            .color(if ok { pal.green } else { pal.red }),
+                    );
+                }
+            }
+        });
+    }
+
+    /// Renders collapsible Voice FX card: 3-Band Voice EQ, De-Esser, Speaker AEC, Channel & Phase.
+    fn render_voice_fx_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        content_w: f32,
+        pal: &Palette,
+        t: &Text,
+    ) {
+        let lang = self.cfg.lang;
+        card_box(ui, content_w, pal, self.cfg.ui.compact_mode, false, |ui, inner_w| {
+            let mut changed = false;
+            let mut restart_needed = false;
+
+            // 1. 3-Band Voice Equalizer
+            bounded_row(ui, inner_w, 22.0, |ui| {
+                ui.label(
+                    egui::RichText::new(t.eq_label)
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_toggle(ui, &mut self.cfg.eq_enabled, pal) {
+                        changed = true;
+                    }
+                });
+            });
+            if self.cfg.eq_enabled {
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    for &ep in &EqPreset::BUILTIN {
+                        let sel = self.cfg.eq_preset == ep;
+                        if seg_pill(ui, ep.label(lang), sel, pal).clicked() {
+                            self.cfg.apply_eq_preset(ep);
+                            changed = true;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                for (lbl, val) in [
+                    (t.eq_low, &mut self.cfg.eq_low_db),
+                    (t.eq_mid, &mut self.cfg.eq_mid_db),
+                    (t.eq_high, &mut self.cfg.eq_high_db),
+                ] {
+                    bounded_row(ui, inner_w, 20.0, |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{lbl}  {:+.1} dB", *val))
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Slider::new(val, -12.0..=12.0)
+                                        .step_by(0.5)
+                                        .show_value(false)
+                                        .trailing_fill(true),
+                                )
+                                .changed()
+                            {
+                                self.cfg.eq_preset = EqPreset::Custom;
+                                changed = true;
+                            }
+                        });
+                    });
+                }
+            }
+
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            // 2. Split-Band De-Esser
+            bounded_row(ui, inner_w, 22.0, |ui| {
+                ui.label(
+                    egui::RichText::new(t.deesser_label)
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_toggle(ui, &mut self.cfg.deesser_enabled, pal) {
+                        changed = true;
+                    }
+                });
+            });
+            if self.cfg.deesser_enabled {
+                bounded_row(ui, inner_w, 20.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  {:.0}%",
+                            t.strength,
+                            self.cfg.deesser_amount * 100.0
+                        ))
+                        .size(11.5)
+                        .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut pct = (self.cfg.deesser_amount * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.cfg.deesser_amount = pct / 100.0;
+                            changed = true;
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            // 3. Acoustic Echo Cancellation (Speaker Loopback AEC)
+            bounded_row(ui, inner_w, 22.0, |ui| {
+                ui.label(
+                    egui::RichText::new(t.aec_label)
+                        .size(12.5)
+                        .strong()
+                        .color(pal.text),
+                )
+                .on_hover_text(t.aec_tip);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if pill_toggle(ui, &mut self.cfg.aec_enabled, pal) {
+                        changed = true;
+                        restart_needed = true;
+                    }
+                });
+            });
+            if self.cfg.aec_enabled {
+                bounded_row(ui, inner_w, 20.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  {:.0}%",
+                            t.strength,
+                            self.cfg.aec_strength * 100.0
+                        ))
+                        .size(11.5)
+                        .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let mut pct = (self.cfg.aec_strength * 100.0).round();
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut pct, 0.0..=100.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.cfg.aec_strength = pct / 100.0;
+                            changed = true;
+                        }
+                    });
+                });
+            }
+
+            ui.add_space(5.0);
+            ui.separator();
+            ui.add_space(5.0);
+
+            // 4. Input Channel Mode & Phase Invert (XLR / Stereo Interfaces)
+            bounded_row(ui, inner_w, 24.0, |ui| {
+                ui.label(
+                    egui::RichText::new(t.channel_mode)
+                        .size(11.5)
+                        .color(pal.muted_txt),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::ComboBox::from_id_salt("ch_mode_cb")
+                        .width(130.0)
+                        .selected_text(self.cfg.input_channel_mode.label(lang))
+                        .show_ui(ui, |ui| {
+                            for mode in InputChannelMode::ALL {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.cfg.input_channel_mode,
+                                        mode,
+                                        mode.label(lang),
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                            }
+                        });
+                });
+            });
+            if ui
+                .checkbox(&mut self.cfg.phase_invert, t.phase_invert)
+                .changed()
+            {
+                changed = true;
+            }
+
+            if restart_needed {
+                self.cfg.save();
+                self.restart_audio();
+            } else if changed {
+                self.sync_params();
+            }
+        });
+    }
+
+    /// Interactive 4-step First-Run Setup Wizard modal.
+    fn render_wizard_window(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        t: &Text,
+        level_db: f32,
+    ) {
+        let mut open = self.wizard_open;
+        let mut close_now = false;
+        let max_sz = (ctx.screen_rect().size() - Vec2::splat(20.0)).max(Vec2::new(300.0, 260.0));
+        egui::Window::new(t.wizard_title)
+            .open(&mut open)
+            .resizable(false)
+            .collapsible(false)
+            .constrain_to(ctx.screen_rect())
+            .default_size([390.0, 320.0])
+            .max_size(max_sz)
+            .frame(
+                egui::Frame::window(&ctx.style())
+                    .fill(pal.bg)
+                    .stroke(Stroke::new(1.2_f32, pal.accent))
+                    .corner_radius(CornerRadius::same(pal.card_radius)),
+            )
+            .show(ctx, |ui| {
+                // Step progress dots
+                ui.horizontal(|ui| {
+                    for s in 0..4u8 {
+                        let col = if s == self.wizard.step {
+                            pal.accent
+                        } else if s < self.wizard.step {
+                            pal.green
+                        } else {
+                            pal.border
+                        };
+                        let (r, _) = ui.allocate_exact_size(Vec2::new(18.0, 6.0), Sense::hover());
+                        ui.painter().rect_filled(r, CornerRadius::same(3), col);
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.label(
+                            egui::RichText::new(format!("{}/4", self.wizard.step + 1))
+                                .size(11.0)
+                                .color(pal.muted_txt),
+                        );
+                    });
+                });
+                ui.add_space(8.0);
+
+                match self.wizard.step {
+                    0 => {
+                        ui.label(
+                            egui::RichText::new(t.wizard_step1_title)
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(t.wizard_step1_desc)
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        ui.add_space(8.0);
+                        ui.horizontal(|ui| {
+                            if seg_pill(ui, "Русский", self.cfg.lang == Lang::Ru, pal).clicked() {
+                                self.cfg.lang = Lang::Ru;
+                                self.cfg.save();
+                                self.tray.set_labels(TrayLabels::from(text(self.cfg.lang)));
+                            }
+                            if seg_pill(ui, "English", self.cfg.lang == Lang::En, pal).clicked() {
+                                self.cfg.lang = Lang::En;
+                                self.cfg.save();
+                                self.tray.set_labels(TrayLabels::from(text(self.cfg.lang)));
+                            }
+                        });
+                        ui.add_space(8.0);
+                        let mut changed = false;
+                        egui::ComboBox::from_id_salt("wiz_mic_cb")
+                            .width(340.0)
+                            .selected_text(truncate(&self.cfg.mic, 42))
+                            .show_ui(ui, |ui| {
+                                for d in &self.inputs {
+                                    if ui
+                                        .selectable_value(&mut self.cfg.mic, d.clone(), d)
+                                        .changed()
+                                    {
+                                        self.preferred_mic = self.cfg.mic.clone();
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if changed {
+                            self.cfg.save();
+                            self.restart_audio();
+                        }
+                        ui.add_space(8.0);
+                        let norm = ((level_db - DB_MIN) / (DB_MAX - DB_MIN)).clamp(0.0, 1.0);
+                        let (bar_r, _) =
+                            ui.allocate_exact_size(Vec2::new(340.0, 10.0), Sense::hover());
+                        ui.painter()
+                            .rect_filled(bar_r, CornerRadius::same(4), pal.meter_idle);
+                        ui.painter().rect_filled(
+                            Rect::from_min_size(
+                                bar_r.min,
+                                Vec2::new(bar_r.width() * norm, bar_r.height()),
+                            ),
+                            CornerRadius::same(4),
+                            pal.green,
+                        );
+                    }
+                    1 => {
+                        ui.label(
+                            egui::RichText::new(t.wizard_step2_title)
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(t.wizard_step2_desc)
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        ui.add_space(8.0);
+                        let mut changed = false;
+                        ui.label(egui::RichText::new(t.output).size(11.5).color(pal.muted_txt));
+                        let out_lbl = if self.cfg.output.is_empty() || self.cfg.output == "__none__"
+                        {
+                            t.no_out.to_string()
+                        } else {
+                            truncate(&self.cfg.output, 42)
+                        };
+                        egui::ComboBox::from_id_salt("wiz_out_cb")
+                            .width(340.0)
+                            .selected_text(out_lbl)
+                            .show_ui(ui, |ui| {
+                                if ui
+                                    .selectable_value(
+                                        &mut self.cfg.output,
+                                        "__none__".to_string(),
+                                        t.no_out,
+                                    )
+                                    .changed()
+                                {
+                                    changed = true;
+                                }
+                                for d in &self.outputs {
+                                    if ui
+                                        .selectable_value(&mut self.cfg.output, d.clone(), d)
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(t.monitor)
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        egui::ComboBox::from_id_salt("wiz_mon_cb")
+                            .width(340.0)
+                            .selected_text(truncate(&self.cfg.monitor, 42))
+                            .show_ui(ui, |ui| {
+                                for d in &self.outputs {
+                                    if !is_virtual_device_name(d)
+                                        && ui
+                                            .selectable_value(
+                                                &mut self.cfg.monitor,
+                                                d.clone(),
+                                                d,
+                                            )
+                                            .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        if changed {
+                            self.cfg.save();
+                            self.restart_audio();
+                        }
+                        if !self.has_vbcable {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!("⚠ {}", t.vbcable_warn))
+                                    .size(11.0)
+                                    .color(pal.gold),
+                            );
+                        }
+                    }
+                    2 => {
+                        ui.label(
+                            egui::RichText::new(t.wizard_step3_title)
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(t.wizard_step3_desc)
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        ui.add_space(8.0);
+                        let busy = self.wizard.calibrating_since.is_some();
+                        if busy {
+                            let elapsed = self
+                                .wizard
+                                .calibrating_since
+                                .map(|s| s.elapsed().as_secs_f32())
+                                .unwrap_or(0.0);
+                            ui.horizontal(|ui| {
+                                ui.spinner();
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "{} ({:.1}s / 3.0s)",
+                                        t.wizard_calibrating,
+                                        elapsed.min(3.0)
+                                    ))
+                                    .size(12.0)
+                                    .color(pal.accent),
+                                );
+                            });
+                        } else {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(t.wizard_calibrate_btn)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.accent_text),
+                                    )
+                                    .fill(pal.accent)
+                                    .corner_radius(CornerRadius::same(pal.btn_radius)),
+                                )
+                                .clicked()
+                            {
+                                self.wizard.cal_samples.clear();
+                                self.wizard.calibrating_since = Some(Instant::now());
+                            }
+                        }
+                        if let Some(floor) = self.wizard.calibrated_floor_db {
+                            ui.add_space(6.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "✓ {} ({:.0} dB → {:.0} dB)",
+                                    t.wizard_calibrated, floor, self.cfg.threshold_db
+                                ))
+                                .size(11.5)
+                                .color(pal.green),
+                            );
+                        }
+                        ui.add_space(8.0);
+                        if ui
+                            .checkbox(&mut self.wizard.using_speakers, t.wizard_using_speakers)
+                            .changed()
+                        {
+                            self.cfg.aec_enabled = self.wizard.using_speakers;
+                            self.cfg.save();
+                            self.restart_audio();
+                        }
+                    }
+                    _ => {
+                        ui.label(
+                            egui::RichText::new(t.wizard_step4_title)
+                                .size(14.5)
+                                .strong()
+                                .color(pal.text),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            egui::RichText::new(t.wizard_step4_desc)
+                                .size(11.5)
+                                .color(pal.muted_txt),
+                        );
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            for (p, lbl) in [
+                                (Preset::Calls, t.preset_calls),
+                                (Preset::Gaming, t.preset_gaming),
+                                (Preset::Stream, t.preset_stream),
+                            ] {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(lbl).size(12.5).color(pal.text),
+                                        )
+                                        .fill(pal.input_bg)
+                                        .stroke(Stroke::new(1.0_f32, pal.accent))
+                                        .corner_radius(CornerRadius::same(pal.btn_radius))
+                                        .min_size(Vec2::new(105.0, 32.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.apply_named_preset_live(p.id());
+                                }
+                            }
+                        });
+                        ui.add_space(10.0);
+                        let mon_on = self.engine.live.monitor_on.load(Ordering::Relaxed);
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(if mon_on { t.stop } else { t.test_mic })
+                                        .size(12.0)
+                                        .strong()
+                                        .color(if mon_on {
+                                            crate::theme::contrasting_text(pal.red)
+                                        } else {
+                                            pal.accent_text
+                                        }),
+                                )
+                                .fill(if mon_on { pal.red } else { pal.accent })
+                                .corner_radius(CornerRadius::same(pal.btn_radius)),
+                            )
+                            .clicked()
+                        {
+                            self.engine
+                                .live
+                                .monitor_on
+                                .store(!mon_on, Ordering::Relaxed);
+                        }
+                    }
+                }
+
+                ui.add_space(14.0);
+                ui.separator();
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    if ui
+                        .add(
+                            egui::Button::new(
+                                egui::RichText::new(t.wizard_skip)
+                                    .size(11.5)
+                                    .color(pal.muted_txt),
+                            )
+                            .fill(Color32::TRANSPARENT),
+                        )
+                        .clicked()
+                    {
+                        self.cfg.wizard_completed = true;
+                        self.cfg.save();
+                        self.engine.live.monitor_on.store(false, Ordering::Relaxed);
+                        close_now = true;
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if self.wizard.step < 3 {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(t.wizard_next)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(pal.accent_text),
+                                    )
+                                    .fill(pal.accent)
+                                    .corner_radius(CornerRadius::same(pal.small_radius)),
+                                )
+                                .clicked()
+                            {
+                                self.wizard.step += 1;
+                            }
+                        } else if ui
+                            .add(
+                                egui::Button::new(
+                                    egui::RichText::new(t.wizard_finish)
+                                        .size(12.0)
+                                        .strong()
+                                        .color(crate::theme::contrasting_text(pal.green)),
+                                )
+                                .fill(pal.green)
+                                .corner_radius(CornerRadius::same(pal.small_radius)),
+                            )
+                            .clicked()
+                        {
+                            self.cfg.wizard_completed = true;
+                            self.cfg.save();
+                            self.engine.live.monitor_on.store(false, Ordering::Relaxed);
+                            close_now = true;
+                        }
+                        if self.wizard.step > 0 {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new(t.wizard_back)
+                                            .size(12.0)
+                                            .color(pal.text),
+                                    )
+                                    .fill(pal.input_bg)
+                                    .stroke(Stroke::new(1.0_f32, pal.border))
+                                    .corner_radius(CornerRadius::same(pal.small_radius)),
+                                )
+                                .clicked()
+                            {
+                                self.wizard.step -= 1;
+                            }
+                        }
+                    });
+                });
+            });
+        if close_now {
+            open = false;
+        }
+        if !open && self.wizard_open {
+            self.cfg.wizard_completed = true;
+            self.cfg.save();
+            self.engine.live.monitor_on.store(false, Ordering::Relaxed);
+        }
+        self.wizard_open = open;
     }
 
     /// Renders the live Interface Customization card directly below the visualizer.
@@ -2931,6 +4568,232 @@ fn draw_threshold_bar(
     }
 
     changed
+}
+
+/// Real-time Noise Reduction (NR), Compressor GR, De-Esser GR, AEC ERLE, and Limiter LED strip.
+#[allow(clippy::too_many_arguments)]
+fn draw_dsp_telemetry_strip(
+    ui: &mut egui::Ui,
+    w: f32,
+    nr_lbl: &str,
+    nr_db: f32,
+    denoise_on: bool,
+    comp_gr_db: f32,
+    comp_on: bool,
+    deesser_gr_db: f32,
+    deesser_on: bool,
+    aec_erle_db: f32,
+    aec_active: bool,
+    limiter_active: bool,
+    pal: &Palette,
+) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
+    let p = ui.painter();
+    let cy = rect.center().y;
+
+    // Left: NR label + mini horizontal bar (0..30 dB)
+    let nr_val = if denoise_on { nr_db.clamp(0.0, 35.0) } else { 0.0 };
+    let nr_txt = if denoise_on && nr_val > 0.4 {
+        format!("{nr_lbl} -{nr_val:.0} dB")
+    } else {
+        format!("{nr_lbl} 0 dB")
+    };
+    p.text(
+        Pos2::new(rect.left() + 2.0, cy),
+        egui::Align2::LEFT_CENTER,
+        nr_txt,
+        egui::FontId::proportional(10.0),
+        if denoise_on && nr_val > 1.0 {
+            pal.accent
+        } else {
+            pal.muted_txt
+        },
+    );
+
+    let bar_x0 = rect.left() + 62.0;
+    let bar_w = (w * 0.28).clamp(44.0, 110.0);
+    let bar_rect = Rect::from_min_max(
+        Pos2::new(bar_x0, cy - 3.0),
+        Pos2::new(bar_x0 + bar_w, cy + 3.0),
+    );
+    p.rect_filled(bar_rect, CornerRadius::same(3), pal.meter_idle);
+    let fill_frac = (nr_val / 30.0).clamp(0.0, 1.0);
+    if fill_frac > 0.02 {
+        let fill_col = if nr_val > 18.0 { pal.green } else { pal.accent };
+        p.rect_filled(
+            Rect::from_min_size(bar_rect.min, Vec2::new(bar_rect.width() * fill_frac, 6.0)),
+            CornerRadius::same(3),
+            fill_col,
+        );
+    }
+
+    // Right: compact status pills (LIM, AEC, DS, AGC) drawn right-to-left
+    let mut rx = rect.right() - 2.0;
+    let mut draw_pill = |label: String, active: bool, col: Color32| {
+        let approx_w = (label.len() as f32 * 5.8 + 10.0).max(28.0);
+        if rx - approx_w < bar_x0 + bar_w + 6.0 {
+            return;
+        }
+        let pr = Rect::from_min_max(
+            Pos2::new(rx - approx_w, cy - 7.0),
+            Pos2::new(rx, cy + 7.0),
+        );
+        let bg = if active {
+            Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 45)
+        } else {
+            pal.input_bg
+        };
+        let fg = if active { col } else { pal.muted_txt };
+        let border = if active { col } else { pal.border };
+        p.rect_filled(pr, CornerRadius::same(3), bg);
+        p.rect_stroke(
+            pr,
+            CornerRadius::same(3),
+            Stroke::new(0.8_f32, border),
+            egui::StrokeKind::Inside,
+        );
+        p.text(
+            pr.center(),
+            egui::Align2::CENTER_CENTER,
+            label,
+            egui::FontId::proportional(9.2),
+            fg,
+        );
+        rx -= approx_w + 4.0;
+    };
+
+    draw_pill("LIM".to_string(), limiter_active, pal.red);
+    if aec_active {
+        let lbl = if aec_erle_db > 0.5 {
+            format!("AEC -{aec_erle_db:.0}")
+        } else {
+            "AEC".to_string()
+        };
+        draw_pill(lbl, aec_erle_db > 0.5, pal.accent);
+    }
+    if deesser_on {
+        let lbl = if deesser_gr_db > 0.4 {
+            format!("DS -{deesser_gr_db:.0}")
+        } else {
+            "DS".to_string()
+        };
+        draw_pill(lbl, deesser_gr_db > 0.4, pal.gold);
+    }
+    if comp_on {
+        let lbl = if comp_gr_db > 0.4 {
+            format!("AGC -{comp_gr_db:.0}")
+        } else {
+            "AGC".to_string()
+        };
+        draw_pill(lbl, comp_gr_db > 0.4, pal.gold);
+    }
+}
+
+enum CapturedHotkey {
+    Cancel,
+    Bound(String),
+}
+
+fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
+    ctx.input(|i| {
+        for ev in &i.events {
+            if let egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } = ev
+            {
+                if *key == egui::Key::Escape {
+                    return Some(CapturedHotkey::Cancel);
+                }
+                if *key == egui::Key::Backspace {
+                    return Some(CapturedHotkey::Bound(String::new()));
+                }
+                if let Some(name) = egui_key_to_name(*key) {
+                    let mut parts = Vec::new();
+                    if modifiers.ctrl {
+                        parts.push("Ctrl");
+                    }
+                    if modifiers.shift {
+                        parts.push("Shift");
+                    }
+                    if modifiers.alt {
+                        parts.push("Alt");
+                    }
+                    parts.push(name);
+                    return Some(CapturedHotkey::Bound(parts.join("+")));
+                }
+            }
+        }
+        None
+    })
+}
+
+fn egui_key_to_name(key: egui::Key) -> Option<&'static str> {
+    use egui::Key;
+    match key {
+        Key::A => Some("A"),
+        Key::B => Some("B"),
+        Key::C => Some("C"),
+        Key::D => Some("D"),
+        Key::E => Some("E"),
+        Key::F => Some("F"),
+        Key::G => Some("G"),
+        Key::H => Some("H"),
+        Key::I => Some("I"),
+        Key::J => Some("J"),
+        Key::K => Some("K"),
+        Key::L => Some("L"),
+        Key::M => Some("M"),
+        Key::N => Some("N"),
+        Key::O => Some("O"),
+        Key::P => Some("P"),
+        Key::Q => Some("Q"),
+        Key::R => Some("R"),
+        Key::S => Some("S"),
+        Key::T => Some("T"),
+        Key::U => Some("U"),
+        Key::V => Some("V"),
+        Key::W => Some("W"),
+        Key::X => Some("X"),
+        Key::Y => Some("Y"),
+        Key::Z => Some("Z"),
+        Key::Num0 => Some("0"),
+        Key::Num1 => Some("1"),
+        Key::Num2 => Some("2"),
+        Key::Num3 => Some("3"),
+        Key::Num4 => Some("4"),
+        Key::Num5 => Some("5"),
+        Key::Num6 => Some("6"),
+        Key::Num7 => Some("7"),
+        Key::Num8 => Some("8"),
+        Key::Num9 => Some("9"),
+        Key::F1 => Some("F1"),
+        Key::F2 => Some("F2"),
+        Key::F3 => Some("F3"),
+        Key::F4 => Some("F4"),
+        Key::F5 => Some("F5"),
+        Key::F6 => Some("F6"),
+        Key::F7 => Some("F7"),
+        Key::F8 => Some("F8"),
+        Key::F9 => Some("F9"),
+        Key::F10 => Some("F10"),
+        Key::F11 => Some("F11"),
+        Key::F12 => Some("F12"),
+        Key::Space => Some("Space"),
+        Key::Tab => Some("Tab"),
+        Key::Insert => Some("Insert"),
+        Key::Delete => Some("Delete"),
+        Key::Home => Some("Home"),
+        Key::End => Some("End"),
+        Key::PageUp => Some("PageUp"),
+        Key::PageDown => Some("PageDown"),
+        Key::Backtick => Some("Backquote"),
+        Key::Minus => Some("Minus"),
+        Key::Equals => Some("Equal"),
+        _ => None,
+    }
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {

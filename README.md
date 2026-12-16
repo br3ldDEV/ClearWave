@@ -35,13 +35,15 @@
 ## ✨ Features
 
 - **Single self-contained native Rust binary** — DeepFilterNet3, RNNoise, and the spectral engine are embedded directly into the executable, with no external DLLs or runtime dependencies.
-- **Ultra-low latency (~20–30 ms)** — lock-free ring buffers (`ringbuf`), 10 ms frames at 48 kHz, and a dedicated **Ultra-Low Latency** mode.
+- **Ultra-low latency (~20–30 ms) & zero echo** — lock-free ring buffers (`ringbuf`), 10 ms frames at 48 kHz, **Latency-Aligned Dry/Wet** (exact sample delay compensation per engine), WASAPI low-latency buffers, and **Ultra-Low Latency** mode.
+- **Full studio Voice FX chain** — 3-band **Voice EQ** (*Flat / Podcast / Radio / Crisp / Warm*), split-band **De-esser**, **Room Dereverb**, speaker **AEC** (via WASAPI / PipeWire loopback), manual input channel selection (`Auto / Left / Right / Mono`), and 180° phase invert.
+- **Reliability & protection** — **Feedback Loop Guard** (detects virtual cable loops & acoustic howling with auto-mute) and automatic **USB Hot-Plug** reconnection.
+- **Smart controls & automation** — customizable global hotkeys, **Push-to-Talk (PTT)** / **Push-to-Mute** (including `Mouse4`/`Mouse5` on Windows), custom presets with **JSON export/import**, **Auto-Profiles by running application**, and an interactive 4-step **Setup Wizard** with 3-second room noise calibration.
 - **Automatic virtual microphone on Linux** — ClearWave automatically creates a **`ClearWave Virtual Mic`** input device in PipeWire / PulseAudio on startup and cleanly removes it on exit. No third-party drivers required.
-- **Customizable Discord-style UI** — 6 color themes (including Midnight OLED, Nord, Catppuccin, Cyberpunk, and Light), custom RGB accent colors, 3 live visualizers (Bars / Waveform / VU Meter), UI scaling (85–130%), corner styles, compact mode, animated mascot, and on-the-fly **RU / EN** language switching.
+- **Customizable Discord-style UI** — 6 color themes (including Midnight OLED, Nord, Catppuccin, Cyberpunk, and Light), custom RGB accent colors, 3 live visualizers (Bars / Waveform / VU Meter), **live NR / AGC / De-esser / AEC / Limiter telemetry**, UI scaling (85–130%), corner styles, compact mode, animated mascot, and on-the-fly **RU / EN** language switching.
 - **Instant sound check** — one-click headphone monitoring (**Mic Test**) + **8-second Before / After recording test** that saves WAV files to the Desktop with built-in playback.
-- **One-click presets** — **Calls**, **Gaming**, and **Stream**.
 - **Built-in auto-updater** — automatic GitHub Releases update notifications with release notes and safe one-click download, `--selftest` verification, and atomic self-update on Windows & Linux.
-- **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), optional minimize-to-tray on close (exits cleanly by default), single-instance window wakeup, subtle Mute / Unmute chime in headphones, global hotkeys, and launch minimized to tray on startup.
+- **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), optional minimize-to-tray on close (exits cleanly by default), single-instance window wakeup, subtle Mute / Unmute chime in headphones, and launch minimized to tray on startup.
 - **Built-in logs & diagnostics** — live DSP load monitoring (ms / 10 ms), XRuns counter, sample rate display, log rotation, crash reports, and a **Copy Report** button with automatic username redaction.
 
 ---
@@ -73,14 +75,15 @@ Audio is processed frame by frame (480 samples = 10 ms @ 48 kHz) in a dedicated 
 
 ```mermaid
 flowchart LR
-    MIC["🎙️ Microphone"] --> GAIN["Input Gain<br/>0–200%"]
-    GAIN --> HPF["Butterworth HPF<br/>60–150 Hz"]
-    HPF --> DN["AI / Spectral Denoiser<br/>Dry/Wet 0–100%"]
-    DN --> COMP["Compressor / AGC"]
-    COMP --> GATE["Adaptive Noise Gate<br/>+ Mute Ramp"]
-    GATE --> LIM["Soft tanh Limiter"]
-    LIM --> VMIC["🔊 Virtual Mic<br/>Discord / OBS / Zoom"]
-    LIM --> MON["🎧 Monitoring<br/>+ Mute Chime"]
+    MIC["🎙️ Microphone<br/>Ch / Phase / Gain"] --> AEC["🔇 AEC<br/>Loopback"]
+    AEC --> HPF["Butterworth HPF<br/>60–150 Hz"]
+    HPF --> DN["AI / Spectral<br/>Aligned Dry/Wet"]
+    DN --> DEREV["Dereverb"]
+    DEREV --> EQ["3-Band EQ<br/>+ De-Esser"]
+    EQ --> COMP["Compressor / AGC"]
+    COMP --> GATE["Noise Gate / PTT<br/>+ Peak Limiter"]
+    GATE --> VMIC["🔊 Virtual Mic<br/>Discord / OBS"]
+    GATE --> MON["🎧 Monitoring<br/>+ Mute Chime"]
 ```
 
 ---

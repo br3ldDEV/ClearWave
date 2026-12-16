@@ -52,6 +52,261 @@ pub enum Preset {
     Stream,
 }
 
+impl Preset {
+    pub fn id(self) -> &'static str {
+        match self {
+            Preset::Calls => "calls",
+            Preset::Gaming => "gaming",
+            Preset::Stream => "stream",
+        }
+    }
+
+    pub fn from_id(id: &str) -> Option<Self> {
+        match id.to_lowercase().as_str() {
+            "calls" | "созвоны" => Some(Preset::Calls),
+            "gaming" | "игры" => Some(Preset::Gaming),
+            "stream" | "стрим" => Some(Preset::Stream),
+            _ => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum EqPreset {
+    #[default]
+    Flat,
+    Podcast,
+    Radio,
+    Crisp,
+    Warm,
+    Custom,
+}
+
+impl EqPreset {
+    pub const BUILTIN: [EqPreset; 5] = [
+        EqPreset::Flat,
+        EqPreset::Podcast,
+        EqPreset::Radio,
+        EqPreset::Crisp,
+        EqPreset::Warm,
+    ];
+
+    pub fn gains(self) -> (f32, f32, f32) {
+        match self {
+            EqPreset::Flat => (0.0, 0.0, 0.0),
+            EqPreset::Podcast => (3.5, -1.5, 3.0),
+            EqPreset::Radio => (4.5, 1.5, 4.0),
+            EqPreset::Crisp => (-1.0, 0.5, 4.5),
+            EqPreset::Warm => (4.0, -1.0, -1.0),
+            EqPreset::Custom => (0.0, 0.0, 0.0),
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (EqPreset::Flat, Lang::Ru) => "Ровный",
+            (EqPreset::Flat, Lang::En) => "Flat",
+            (EqPreset::Podcast, Lang::Ru) => "Подкаст",
+            (EqPreset::Podcast, Lang::En) => "Podcast",
+            (EqPreset::Radio, Lang::Ru) => "Радио",
+            (EqPreset::Radio, Lang::En) => "Radio",
+            (EqPreset::Crisp, Lang::Ru) => "Чёткий",
+            (EqPreset::Crisp, Lang::En) => "Crisp",
+            (EqPreset::Warm, Lang::Ru) => "Тёплый",
+            (EqPreset::Warm, Lang::En) => "Warm",
+            (EqPreset::Custom, Lang::Ru) => "Свой",
+            (EqPreset::Custom, Lang::En) => "Custom",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum InputChannelMode {
+    #[default]
+    Auto,
+    Left,
+    Right,
+    MonoMix,
+}
+
+impl InputChannelMode {
+    pub const ALL: [InputChannelMode; 4] = [
+        InputChannelMode::Auto,
+        InputChannelMode::Left,
+        InputChannelMode::Right,
+        InputChannelMode::MonoMix,
+    ];
+
+    pub fn to_u8(self) -> u8 {
+        match self {
+            InputChannelMode::Auto => 0,
+            InputChannelMode::Left => 1,
+            InputChannelMode::Right => 2,
+            InputChannelMode::MonoMix => 3,
+        }
+    }
+
+    pub fn from_u8(v: u8) -> Self {
+        match v {
+            1 => InputChannelMode::Left,
+            2 => InputChannelMode::Right,
+            3 => InputChannelMode::MonoMix,
+            _ => InputChannelMode::Auto,
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (InputChannelMode::Auto, Lang::Ru) => "Авто",
+            (InputChannelMode::Auto, Lang::En) => "Auto",
+            (InputChannelMode::Left, Lang::Ru) => "Левый (Ch1)",
+            (InputChannelMode::Left, Lang::En) => "Left (Ch1)",
+            (InputChannelMode::Right, Lang::Ru) => "Правый (Ch2)",
+            (InputChannelMode::Right, Lang::En) => "Right (Ch2)",
+            (InputChannelMode::MonoMix, Lang::Ru) => "Моно (L+R)",
+            (InputChannelMode::MonoMix, Lang::En) => "Mono (L+R)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum TalkMode {
+    #[default]
+    VoiceActivity,
+    PushToTalk,
+    PushToMute,
+}
+
+impl TalkMode {
+    pub const ALL: [TalkMode; 3] = [
+        TalkMode::VoiceActivity,
+        TalkMode::PushToTalk,
+        TalkMode::PushToMute,
+    ];
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (TalkMode::VoiceActivity, Lang::Ru) => "Голос (VAD)",
+            (TalkMode::VoiceActivity, Lang::En) => "Voice (VAD)",
+            (TalkMode::PushToTalk, Lang::Ru) => "Push-to-Talk",
+            (TalkMode::PushToTalk, Lang::En) => "Push-to-Talk",
+            (TalkMode::PushToMute, Lang::Ru) => "Push-to-Mute",
+            (TalkMode::PushToMute, Lang::En) => "Push-to-Mute",
+        }
+    }
+}
+
+/// Capturable DSP settings for custom presets and JSON export/import.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PresetSettings {
+    pub denoise: bool,
+    pub denoiser: DenoiserKind,
+    pub denoise_mix: f32,
+    pub hpf_enabled: bool,
+    pub hpf_cutoff: f32,
+    pub compressor_enabled: bool,
+    pub eq_enabled: bool,
+    pub eq_preset: EqPreset,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub deesser_enabled: bool,
+    pub deesser_amount: f32,
+    pub dereverb: f32,
+    pub aec_enabled: bool,
+    pub aec_strength: f32,
+    pub auto_gate: bool,
+    pub threshold_db: f32,
+    pub hold_ms: u32,
+    pub release_ms: u32,
+    pub ultra_low_latency: bool,
+    pub mic_gain: f32,
+    pub input_channel_mode: InputChannelMode,
+    pub phase_invert: bool,
+    pub talk_mode: TalkMode,
+}
+
+impl Default for PresetSettings {
+    fn default() -> Self {
+        Self::from(&AppConfig::default())
+    }
+}
+
+impl From<&AppConfig> for PresetSettings {
+    fn from(c: &AppConfig) -> Self {
+        Self {
+            denoise: c.denoise,
+            denoiser: c.denoiser,
+            denoise_mix: c.denoise_mix,
+            hpf_enabled: c.hpf_enabled,
+            hpf_cutoff: c.hpf_cutoff,
+            compressor_enabled: c.compressor_enabled,
+            eq_enabled: c.eq_enabled,
+            eq_preset: c.eq_preset,
+            eq_low_db: c.eq_low_db,
+            eq_mid_db: c.eq_mid_db,
+            eq_high_db: c.eq_high_db,
+            deesser_enabled: c.deesser_enabled,
+            deesser_amount: c.deesser_amount,
+            dereverb: c.dereverb,
+            aec_enabled: c.aec_enabled,
+            aec_strength: c.aec_strength,
+            auto_gate: c.auto_gate,
+            threshold_db: c.threshold_db,
+            hold_ms: c.hold_ms,
+            release_ms: c.release_ms,
+            ultra_low_latency: c.ultra_low_latency,
+            mic_gain: c.mic_gain,
+            input_channel_mode: c.input_channel_mode,
+            phase_invert: c.phase_invert,
+            talk_mode: c.talk_mode,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CustomPreset {
+    pub name: String,
+    #[serde(default)]
+    pub settings: PresetSettings,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AppProfileRule {
+    pub process_name: String,
+    pub preset_name: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+pub fn default_app_profile_rules() -> Vec<AppProfileRule> {
+    vec![
+        AppProfileRule {
+            process_name: "obs64".to_string(),
+            preset_name: "stream".to_string(),
+            enabled: true,
+        },
+        AppProfileRule {
+            process_name: "discord".to_string(),
+            preset_name: "calls".to_string(),
+            enabled: true,
+        },
+        AppProfileRule {
+            process_name: "cs2".to_string(),
+            preset_name: "gaming".to_string(),
+            enabled: true,
+        },
+    ]
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -65,18 +320,48 @@ pub struct AppConfig {
     pub hpf_enabled: bool,
     pub hpf_cutoff: f32,
     pub compressor_enabled: bool,
+    // v1.3.0 DSP features
+    pub eq_enabled: bool,
+    pub eq_preset: EqPreset,
+    pub eq_low_db: f32,
+    pub eq_mid_db: f32,
+    pub eq_high_db: f32,
+    pub deesser_enabled: bool,
+    pub deesser_amount: f32,
+    pub dereverb: f32,
+    pub aec_enabled: bool,
+    pub aec_strength: f32,
+    pub input_channel_mode: InputChannelMode,
+    pub phase_invert: bool,
+    // Gate & Latency
     pub auto_gate: bool,
     pub threshold_db: f32,
     pub hold_ms: u32,
     pub release_ms: u32,
     pub ultra_low_latency: bool,
+    pub wasapi_low_latency: bool,
+    pub feedback_auto_mute: bool,
+    pub hotplug_enabled: bool,
+    // Gain & Chime
     pub mic_gain: f32,
     pub monitor_gain: f32,
     pub mute_beep: bool,
+    // Hotkeys & PTT
     pub hotkeys_enabled: bool,
+    pub talk_mode: TalkMode,
+    pub hotkey_mute: String,
+    pub hotkey_denoise: String,
+    pub hotkey_ptt: String,
+    pub ptt_release_delay_ms: u32,
+    // Presets & Auto-Profiles
+    pub custom_presets: Vec<CustomPreset>,
+    pub auto_profiles_enabled: bool,
+    pub app_profile_rules: Vec<AppProfileRule>,
+    // App Behavior & Wizard
     pub close_to_tray: bool,
     pub auto_check_updates: bool,
     pub dismissed_update_version: String,
+    pub wizard_completed: bool,
     pub ui: UiCustomization,
 }
 
@@ -93,18 +378,42 @@ impl Default for AppConfig {
             hpf_enabled: true,
             hpf_cutoff: 80.0,
             compressor_enabled: false,
+            eq_enabled: false,
+            eq_preset: EqPreset::Flat,
+            eq_low_db: 0.0,
+            eq_mid_db: 0.0,
+            eq_high_db: 0.0,
+            deesser_enabled: false,
+            deesser_amount: 0.5,
+            dereverb: 0.0,
+            aec_enabled: false,
+            aec_strength: 0.70,
+            input_channel_mode: InputChannelMode::Auto,
+            phase_invert: false,
             auto_gate: true,
             threshold_db: -50.0,
             hold_ms: 350,
             release_ms: 180,
             ultra_low_latency: true,
+            wasapi_low_latency: true,
+            feedback_auto_mute: true,
+            hotplug_enabled: true,
             mic_gain: 1.0,
             monitor_gain: 1.0,
             mute_beep: true,
             hotkeys_enabled: true,
+            talk_mode: TalkMode::VoiceActivity,
+            hotkey_mute: "Ctrl+Shift+M".to_string(),
+            hotkey_denoise: "Ctrl+Shift+N".to_string(),
+            hotkey_ptt: "F9".to_string(),
+            ptt_release_delay_ms: 200,
+            custom_presets: Vec::new(),
+            auto_profiles_enabled: false,
+            app_profile_rules: default_app_profile_rules(),
             close_to_tray: false,
             auto_check_updates: true,
             dismissed_update_version: String::new(),
+            wizard_completed: false,
             ui: UiCustomization::default(),
         }
     }
@@ -120,6 +429,9 @@ impl AppConfig {
                 self.hpf_enabled = true;
                 self.hpf_cutoff = 80.0;
                 self.compressor_enabled = true;
+                self.eq_enabled = false;
+                self.deesser_enabled = false;
+                self.dereverb = 0.15;
                 self.auto_gate = true;
                 self.hold_ms = 380;
                 self.release_ms = 200;
@@ -132,6 +444,9 @@ impl AppConfig {
                 self.hpf_enabled = true;
                 self.hpf_cutoff = 100.0;
                 self.compressor_enabled = false;
+                self.eq_enabled = false;
+                self.deesser_enabled = false;
+                self.dereverb = 0.0;
                 self.auto_gate = true;
                 self.hold_ms = 220;
                 self.release_ms = 130;
@@ -144,6 +459,11 @@ impl AppConfig {
                 self.hpf_enabled = true;
                 self.hpf_cutoff = 70.0;
                 self.compressor_enabled = true;
+                self.eq_enabled = true;
+                self.apply_eq_preset(EqPreset::Podcast);
+                self.deesser_enabled = true;
+                self.deesser_amount = 0.45;
+                self.dereverb = 0.20;
                 self.auto_gate = false;
                 self.threshold_db = -48.0;
                 self.hold_ms = 450;
@@ -151,6 +471,117 @@ impl AppConfig {
                 self.ultra_low_latency = false;
             }
         }
+    }
+
+    pub fn apply_eq_preset(&mut self, preset: EqPreset) {
+        self.eq_preset = preset;
+        if preset != EqPreset::Custom {
+            let (l, m, h) = preset.gains();
+            self.eq_low_db = l;
+            self.eq_mid_db = m;
+            self.eq_high_db = h;
+        }
+    }
+
+    pub fn apply_preset_settings(&mut self, s: &PresetSettings) {
+        self.denoise = s.denoise;
+        self.denoiser = s.denoiser;
+        self.denoise_mix = s.denoise_mix.clamp(0.0, 1.0);
+        self.hpf_enabled = s.hpf_enabled;
+        self.hpf_cutoff = s.hpf_cutoff.clamp(60.0, 150.0);
+        self.compressor_enabled = s.compressor_enabled;
+        self.eq_enabled = s.eq_enabled;
+        self.eq_preset = s.eq_preset;
+        self.eq_low_db = s.eq_low_db.clamp(-12.0, 12.0);
+        self.eq_mid_db = s.eq_mid_db.clamp(-12.0, 12.0);
+        self.eq_high_db = s.eq_high_db.clamp(-12.0, 12.0);
+        self.deesser_enabled = s.deesser_enabled;
+        self.deesser_amount = s.deesser_amount.clamp(0.0, 1.0);
+        self.dereverb = s.dereverb.clamp(0.0, 1.0);
+        self.aec_enabled = s.aec_enabled;
+        self.aec_strength = s.aec_strength.clamp(0.0, 1.0);
+        self.auto_gate = s.auto_gate;
+        self.threshold_db = s.threshold_db.clamp(-90.0, 0.0);
+        self.hold_ms = s.hold_ms.clamp(50, 1000);
+        self.release_ms = s.release_ms.clamp(40, 600);
+        self.ultra_low_latency = s.ultra_low_latency;
+        self.mic_gain = s.mic_gain.clamp(0.0, 2.0);
+        self.input_channel_mode = s.input_channel_mode;
+        self.phase_invert = s.phase_invert;
+        self.talk_mode = s.talk_mode;
+    }
+
+    /// Applies either a built-in preset id (`calls`/`gaming`/`stream`) or a named custom preset.
+    /// Returns `true` if a matching preset was found and applied.
+    pub fn apply_named_preset(&mut self, name: &str) -> bool {
+        if let Some(p) = Preset::from_id(name) {
+            self.apply_preset(p);
+            return true;
+        }
+        if let Some(found) = self
+            .custom_presets
+            .iter()
+            .find(|p| p.name.eq_ignore_ascii_case(name))
+            .cloned()
+        {
+            self.apply_preset_settings(&found.settings);
+            return true;
+        }
+        false
+    }
+
+    pub fn save_custom_preset(&mut self, name: String) {
+        let trimmed = name.trim().to_string();
+        if trimmed.is_empty() {
+            return;
+        }
+        let settings = PresetSettings::from(&*self);
+        if let Some(existing) = self
+            .custom_presets
+            .iter_mut()
+            .find(|p| p.name.eq_ignore_ascii_case(&trimmed))
+        {
+            existing.name = trimmed;
+            existing.settings = settings;
+        } else {
+            self.custom_presets.push(CustomPreset {
+                name: trimmed,
+                settings,
+            });
+        }
+    }
+
+    pub fn export_current_preset_json(&self, name: &str) -> Result<String, String> {
+        let preset = CustomPreset {
+            name: if name.trim().is_empty() {
+                "ClearWave Preset".to_string()
+            } else {
+                name.trim().to_string()
+            },
+            settings: PresetSettings::from(self),
+        };
+        serde_json::to_string_pretty(&preset).map_err(|e| format!("Export error: {e}"))
+    }
+
+    pub fn import_preset_json(&mut self, json: &str) -> Result<String, String> {
+        let trimmed = json.trim();
+        if let Ok(preset) = serde_json::from_str::<CustomPreset>(trimmed) {
+            let name = if preset.name.trim().is_empty() {
+                "Imported".to_string()
+            } else {
+                preset.name.trim().to_string()
+            };
+            self.apply_preset_settings(&preset.settings);
+            self.save_custom_preset(name.clone());
+            return Ok(name);
+        }
+        if let Ok(settings) = serde_json::from_str::<PresetSettings>(trimmed) {
+            let name = "Imported".to_string();
+            self.apply_preset_settings(&settings);
+            self.save_custom_preset(name.clone());
+            return Ok(name);
+        }
+        Err("Invalid ClearWave preset JSON".to_string())
     }
 
     pub fn config_path() -> PathBuf {
@@ -169,7 +600,12 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
-            if let Ok(cfg) = serde_json::from_str(&text) {
+            let has_wizard_key = text.contains("\"wizard_completed\"");
+            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
+                // Existing v1.0-v1.2 users already configured ClearWave; don't force the wizard on upgrade
+                if !has_wizard_key && !cfg.mic.is_empty() {
+                    cfg.wizard_completed = true;
+                }
                 return cfg;
             }
         }
@@ -209,5 +645,36 @@ mod tests {
         assert_eq!(cfg.ui.theme, ThemePreset::DiscordDark);
         assert_eq!(cfg.ui.accent, AccentPreset::ThemeDefault);
         assert_eq!(cfg.ui.visualizer, VisualizerStyle::Bars);
+        assert_eq!(cfg.eq_preset, EqPreset::Flat);
+        assert_eq!(cfg.talk_mode, TalkMode::VoiceActivity);
+        assert_eq!(cfg.hotkey_mute, "Ctrl+Shift+M");
+        assert_eq!(cfg.input_channel_mode, InputChannelMode::Auto);
+    }
+
+    #[test]
+    fn custom_preset_export_and_import_roundtrip() {
+        let mut cfg = AppConfig::default();
+        cfg.eq_enabled = true;
+        cfg.apply_eq_preset(EqPreset::Radio);
+        cfg.deesser_enabled = true;
+        cfg.deesser_amount = 0.65;
+        cfg.dereverb = 0.4;
+        cfg.aec_enabled = true;
+        cfg.input_channel_mode = InputChannelMode::Right;
+        cfg.phase_invert = true;
+
+        let json = cfg.export_current_preset_json("My Voice").unwrap();
+        let mut cfg2 = AppConfig::default();
+        let imported_name = cfg2.import_preset_json(&json).unwrap();
+        assert_eq!(imported_name, "My Voice");
+        assert!(cfg2.eq_enabled);
+        assert_eq!(cfg2.eq_preset, EqPreset::Radio);
+        assert!((cfg2.eq_low_db - 4.5).abs() < 1e-4);
+        assert!(cfg2.deesser_enabled);
+        assert!((cfg2.dereverb - 0.4).abs() < 1e-4);
+        assert!(cfg2.aec_enabled);
+        assert_eq!(cfg2.input_channel_mode, InputChannelMode::Right);
+        assert!(cfg2.phase_invert);
+        assert_eq!(cfg2.custom_presets.len(), 1);
     }
 }

@@ -746,6 +746,96 @@ impl WindowWake {
     }
 }
 
+// ── Running Process Detection (Auto-Profiles) & Audio Thread Priority ───────
+
+/// Returns lowercase executable names (without `.exe` suffix) of currently running processes.
+/// Uses native Win32 ToolHelp snapshot on Windows and `/proc/*/comm` on Linux (zero subprocesses).
+pub fn list_running_process_names() -> Vec<String> {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+        use windows_sys::Win32::System::Diagnostics::ToolHelp::{
+            CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W,
+            TH32CS_SNAPPROCESS,
+        };
+        let mut names = Vec::new();
+        unsafe {
+            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+            if snap == INVALID_HANDLE_VALUE || snap.is_null() {
+                return names;
+            }
+            let mut entry: PROCESSENTRY32W = std::mem::zeroed();
+            entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    let len = entry
+                        .szExeFile
+                        .iter()
+                        .position(|&c| c == 0)
+                        .unwrap_or(entry.szExeFile.len());
+                    let raw = String::from_utf16_lossy(&entry.szExeFile[..len]).to_lowercase();
+                    let stem = raw.strip_suffix(".exe").unwrap_or(&raw).to_string();
+                    if !stem.is_empty() {
+                        names.push(stem);
+                    }
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            CloseHandle(snap);
+        }
+        names
+    }
+    #[cfg(target_os = "linux")]
+    {
+        let mut names = Vec::new();
+        if let Ok(entries) = std::fs::read_dir("/proc") {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                if let Some(s) = fname.to_str() {
+                    if s.bytes().all(|b| b.is_ascii_digit()) {
+                        if let Ok(comm) = std::fs::read_to_string(entry.path().join("comm")) {
+                            let clean = comm.trim().to_lowercase();
+                            if !clean.is_empty() {
+                                names.push(clean);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        names
+    }
+    #[cfg(not(any(windows, target_os = "linux")))]
+    {
+        Vec::new()
+    }
+}
+
+/// Gently raises the current real-time DSP worker thread priority to reduce audio XRuns.
+pub fn boost_audio_thread_priority() {
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Threading::{
+            GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
+        };
+        unsafe {
+            let _ = SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_ABOVE_NORMAL);
+        }
+    }
+}
+
+/// Polls whether a Win32 virtual key (including Mouse4=0x05 / Mouse5=0x06) is currently held down.
+#[cfg(windows)]
+pub fn is_virtual_key_pressed(vk: i32) -> bool {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+    if vk <= 0 {
+        return false;
+    }
+    unsafe { (GetAsyncKeyState(vk) as u16 & 0x8000) != 0 }
+}
+
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
