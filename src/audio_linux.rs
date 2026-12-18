@@ -926,11 +926,12 @@ pub fn open_loopback_stream(
                 })));
             }
 
-            if let Err(e) = stream.borrow_mut().connect_record(
+            let conn_res = stream.borrow_mut().connect_record(
                 Some(&monitor_src),
                 Some(&attr),
                 StreamFlagSet::ADJUST_LATENCY,
-            ) {
+            );
+            if let Err(e) = conn_res {
                 stream.borrow_mut().set_read_callback(None);
                 drop(stream);
                 context.disconnect();
@@ -951,7 +952,8 @@ pub fn open_loopback_stream(
                     mainloop.stop();
                     return;
                 }
-                match stream.borrow().get_state() {
+                let st_state = stream.borrow().get_state();
+                match st_state {
                     StreamState::Ready => break,
                     StreamState::Failed | StreamState::Terminated => {
                         stream.borrow_mut().set_read_callback(None);
