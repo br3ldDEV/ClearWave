@@ -871,6 +871,7 @@ impl SpectralDenoiser {
 /// boxy late room tails while preserving direct voice attacks.
 pub struct SpectralDereverb {
     win: Vec<f32>,
+    previous_raw: Option<[f32; FRAME]>,
     prev: [f32; FRAME],
     tail: [f32; FRAME],
     hist_power: Vec<Vec<f32>>,
@@ -894,6 +895,7 @@ impl SpectralDereverb {
         let fft_inv = planner.plan_fft_inverse(n2);
         Self {
             win,
+            previous_raw: None,
             prev: [0.0; FRAME],
             tail: [0.0; FRAME],
             hist_power: vec![vec![0.0; n2]; 3], // 30 ms early-reflection preservation window
@@ -904,6 +906,28 @@ impl SpectralDereverb {
             fft_fwd,
             fft_inv,
             buf: vec![Complex::new(0.0, 0.0); n2],
+        }
+    }
+
+    /// The overlap-add output belongs to the preceding frame. Keep the
+    /// "before" recording on the same timeline, including after a bypass.
+    pub fn process_pair(
+        &mut self,
+        raw: &mut [f32; FRAME],
+        processed: &mut [f32; FRAME],
+        amount: f32,
+    ) {
+        if amount > 0.01 {
+            *raw = self.previous_raw.replace(*raw).unwrap_or([0.0; FRAME]);
+            self.process_in_place(processed, amount);
+        } else if self.previous_raw.take().is_some() {
+            self.prev.fill(0.0);
+            self.tail.fill(0.0);
+            for frame in &mut self.hist_power {
+                frame.fill(0.0);
+            }
+            self.reverb_psd.fill(0.0);
+            self.gain.fill(1.0);
         }
     }
 
@@ -1458,6 +1482,25 @@ impl CubicResampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn dereverb_keeps_recordings_aligned_and_clears_history_on_bypass() {
+        let mut fx = SpectralDereverb::new();
+        for (amount, input, expected) in [
+            (0.0, 0.5, 0.5),
+            (0.15, 0.5, 0.0),
+            (0.15, 0.4, 0.5),
+            (0.0, 0.0, 0.0),
+            (0.15, 0.0, 0.0),
+        ] {
+            let mut raw = [0.0; FRAME];
+            raw[170] = input;
+            let mut processed = raw;
+            fx.process_pair(&mut raw, &mut processed, amount);
+            assert_eq!(raw[170], expected);
+            assert!((processed[170] - expected).abs() < 0.001);
+        }
+    }
 
     #[test]
     fn rms_db_handles_non_finite_samples() {

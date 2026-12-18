@@ -850,6 +850,49 @@ impl LiveState {
     }
 }
 
+/// Keep the denoiser idle during bypass, then discard its buffered output
+/// until it contains only frames captured since resuming.
+struct WetMix {
+    previous: f32,
+    warmup_samples: usize,
+}
+
+impl WetMix {
+    fn new(previous: f32) -> Self {
+        Self { previous, warmup_samples: 0 }
+    }
+
+    fn process(
+        &mut self,
+        denoiser: &mut Denoiser,
+        input: &[f32; FRAME],
+        dry: &[f32; FRAME],
+        output: &mut [f32; FRAME],
+        target: f32,
+    ) -> Option<f32> {
+        let start = self.previous;
+        if start <= 0.001 && target <= 0.001 {
+            self.warmup_samples = denoiser.delay_samples();
+            output.copy_from_slice(dry);
+            return None;
+        }
+        let prob = denoiser.process(input, output);
+        if self.warmup_samples > 0 {
+            self.warmup_samples = self.warmup_samples.saturating_sub(FRAME);
+            output.copy_from_slice(dry);
+            return None;
+        }
+        self.previous = target;
+        if start < 0.999 || target < 0.999 {
+            for i in 0..FRAME {
+                let mix = start + (target - start) * (i as f32 / FRAME as f32);
+                output[i] = output[i] * mix + dry[i] * (1.0 - mix);
+            }
+        }
+        prob
+    }
+}
+
 pub struct AudioEngine {
     pub params: Arc<Mutex<AudioParams>>,
     pub live: Arc<LiveState>,
@@ -977,7 +1020,7 @@ impl AudioEngine {
                 1,
                 low_lat_buf,
                 None,
-                None,
+                Some(Arc::clone(&self.live.stream_error_flag)),
             ) {
                 Ok((stream, prod, sr)) => {
                     logger::debug("AUDIO", format!("Monitor opened: '{mon_name}' ({sr} Hz)"));
@@ -1120,10 +1163,10 @@ impl AudioEngine {
 
             let init_p = params.lock().map(|p| p.clone()).ok();
             let mut prev_mic_gain: f32 = init_p.as_ref().map(|p| p.mic_gain).unwrap_or(1.0);
-            let mut prev_wet_mix: f32 = init_p
+            let mut wet_mix = WetMix::new(init_p
                 .as_ref()
                 .map(|p| if p.denoise { p.denoise_mix.clamp(0.0, 1.0) } else { 0.0 })
-                .unwrap_or(1.0);
+                .unwrap_or(1.0));
             let mut prev_mon_gain: f32 = init_p.as_ref().map(|p| p.monitor_gain).unwrap_or(1.0);
             let mut wave_hist = [0.0f32; 48];
             let mut wave_idx = 0usize;
@@ -1278,32 +1321,16 @@ impl AudioEngine {
                 } else {
                     0.0
                 };
-                let mix0 = prev_wet_mix;
-                let mix1 = target_mix;
-                prev_wet_mix = mix1;
-                let prob = if mix0 > 0.001 || mix1 > 0.001 {
-                    let pr = denoiser.process(&clean_frame, &mut dn_frame);
-                    if mix0 < 0.999 || mix1 < 0.999 {
-                        for i in 0..FRAME {
-                            let mix = mix0 + (mix1 - mix0) * (i as f32 * inv_frame);
-                            dn_frame[i] = dn_frame[i] * mix + aligned_dry[i] * (1.0 - mix);
-                        }
-                    }
-                    let inst_nr = (rms_db(&aligned_dry) - rms_db(&dn_frame)).clamp(0.0, 40.0);
-                    smooth_nr_db = smooth_nr_db * 0.78 + inst_nr * 0.22;
-                    if p.denoise { pr } else { None }
-                } else {
-                    dn_frame.copy_from_slice(&aligned_dry);
-                    smooth_nr_db *= 0.80;
-                    None
-                };
+                let prob = wet_mix.process(
+                    &mut denoiser, &clean_frame, &aligned_dry, &mut dn_frame, target_mix,
+                ).filter(|_| p.denoise);
+                let inst_nr = (rms_db(&aligned_dry) - rms_db(&dn_frame)).clamp(0.0, 40.0);
+                smooth_nr_db = smooth_nr_db * 0.78 + inst_nr * 0.22;
                 live.nr_db_bits
                     .store(smooth_nr_db.to_bits(), Ordering::Relaxed);
 
                 // 3b. Room Dereverb (late reverberation suppression)
-                if p.dereverb > 0.01 {
-                    dereverb.process_in_place(&mut dn_frame, p.dereverb);
-                }
+                dereverb.process_pair(&mut aligned_raw, &mut dn_frame, p.dereverb);
 
                 // 4. Level, Adaptive Noise Gate & Talk Mode (VAD / PTT / PTM)
                 let lvl = rms_db(&dn_frame);
@@ -1738,11 +1765,36 @@ mod tests {
     use super::*;
 
     #[test]
+    fn resuming_denoise_does_not_replay_pre_bypass_audio() {
+        let mut denoiser = Denoiser::create(DenoiserKind::SpectralSoft).unwrap();
+        let mut mix = WetMix::new(1.0);
+        let silence = [0.0; FRAME];
+        let mut impulse = silence;
+        impulse[170] = 0.6;
+        let mut out = silence;
+        mix.process(&mut denoiser, &impulse, &silence, &mut out, 0.0);
+        for _ in 0..100 {
+            mix.process(&mut denoiser, &silence, &silence, &mut out, 0.0);
+        }
+        for _ in 0..3 {
+            mix.process(&mut denoiser, &silence, &silence, &mut out, 1.0);
+            assert!(out.iter().all(|v| v.abs() < 0.001));
+        }
+        mix.process(&mut denoiser, &impulse, &silence, &mut out, 1.0);
+        mix.process(&mut denoiser, &silence, &silence, &mut out, 1.0);
+        assert!(out[170].abs() > 0.05);
+    }
+
+    #[test]
     fn feedback_guard_detects_virtual_loop_and_output_monitor_echo() {
+        #[cfg(target_os = "linux")]
+        let cable = "ClearWave Virtual Mic";
+        #[cfg(not(target_os = "linux"))]
+        let cable = "CABLE Input (VB-Audio Virtual Cable)";
         assert_eq!(
             detect_routing_feedback(
                 "CABLE Output (VB-Audio Virtual Cable)",
-                "CABLE Input (VB-Audio Virtual Cable)",
+                cable,
                 "Speakers"
             ),
             Some(FeedbackRisk::VirtualCableLoop)
@@ -1754,7 +1806,7 @@ mod tests {
         assert_eq!(
             detect_routing_feedback(
                 "USB Mic",
-                "CABLE Input (VB-Audio Virtual Cable)",
+                cable,
                 "Headphones"
             ),
             None

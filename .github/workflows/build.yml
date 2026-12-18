@@ -21,8 +21,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
+      - name: Run regression tests
+        run: cargo test --locked
+
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run DSP self-test
         run: .\target\release\clearwave.exe --selftest
@@ -55,8 +58,11 @@ jobs:
             libxrandr-dev \
             libgl1-mesa-dev
 
+      - name: Run regression tests
+        run: cargo test --locked
+
       - name: Build release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Run DSP self-test
         run: ./target/release/clearwave --selftest

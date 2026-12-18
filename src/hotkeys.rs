@@ -3,9 +3,9 @@ use crate::logger;
 use crate::platform::WindowWake;
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::mpsc::Sender;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,16 +122,9 @@ fn parse_key_code(k: &str) -> Option<Code> {
     }
 }
 
-/// Converts a key spec (including `Mouse4` / `Mouse5` / `CapsLock` / `RightCtrl` / `F1`..`F12`)
-/// into a Win32 Virtual-Key code for low-latency Push-to-Talk polling.
-pub fn parse_ptt_vk(spec: &str) -> i32 {
-    let last = spec
-        .trim()
-        .split('+')
-        .next_back()
-        .unwrap_or("")
-        .trim()
-        .to_lowercase();
+#[cfg(any(windows, test))]
+fn parse_ptt_vk(spec: &str) -> i32 {
+    let last = spec.trim().to_lowercase();
     if last.len() == 1 {
         let ch = last.as_bytes()[0];
         if ch.is_ascii_lowercase() {
@@ -146,11 +139,14 @@ pub fn parse_ptt_vk(spec: &str) -> i32 {
         "mouse5" | "xbutton2" => 0x06,
         "mouse3" | "middle" => 0x04,
         "tab" => 0x09,
-        "shift" | "leftshift" => 0xA0,
+        "shift" => 0x10,
+        "ctrl" | "control" => 0x11,
+        "alt" => 0x12,
+        "leftshift" => 0xA0,
         "rightshift" => 0xA1,
-        "ctrl" | "leftctrl" => 0xA2,
+        "leftctrl" => 0xA2,
         "rightctrl" => 0xA3,
-        "alt" | "leftalt" => 0xA4,
+        "leftalt" => 0xA4,
         "rightalt" => 0xA5,
         "capslock" | "caps" => 0x14,
         "space" => 0x20,
@@ -163,6 +159,8 @@ pub fn parse_ptt_vk(spec: &str) -> i32 {
         "pause" => 0x13,
         "scrolllock" => 0x91,
         "backquote" | "`" | "~" => 0xC0,
+        "minus" | "-" => 0xBD,
+        "equal" | "=" => 0xBB,
         "f1" => 0x70,
         "f2" => 0x71,
         "f3" => 0x72,
@@ -186,6 +184,37 @@ pub fn parse_ptt_vk(spec: &str) -> i32 {
         "numpad8" | "num8" => 0x68,
         "numpad9" | "num9" => 0x69,
         _ => 0,
+    }
+}
+
+// Serialize binding changes with background key events so a late press can't
+// reopen the mic after disabling shortcuts. The DSP only reads the atomic.
+struct PttState {
+    held: Arc<AtomicBool>,
+    enabled: bool,
+    #[cfg(any(windows, test))]
+    keys: Vec<i32>,
+}
+
+impl PttState {
+    fn new(held: Arc<AtomicBool>, enabled: bool, mode: TalkMode, spec: &str) -> Self {
+        held.store(false, Ordering::Relaxed);
+        Self {
+            held,
+            enabled: enabled && mode != TalkMode::VoiceActivity && !spec.trim().is_empty(),
+            #[cfg(any(windows, test))]
+            keys: spec.split('+').map(parse_ptt_vk).collect(),
+        }
+    }
+
+    fn set(&self, pressed: bool) -> bool {
+        let next = self.enabled && pressed;
+        self.held.swap(next, Ordering::Relaxed) != next
+    }
+
+    #[cfg(any(windows, test))]
+    fn poll(&self, pressed: impl Fn(i32) -> bool) -> bool {
+        self.set(self.enabled && self.keys.iter().all(|&vk| vk != 0 && pressed(vk)))
     }
 }
 
@@ -223,9 +252,7 @@ pub struct HotkeyController {
     denoise_id: Arc<AtomicU32>,
     #[cfg(not(windows))]
     ptt_id: Arc<AtomicU32>,
-    ptt_vk: Arc<AtomicI32>,
-    ptt_mode_active: Arc<AtomicBool>,
-    ptt_held: Arc<AtomicBool>,
+    ptt: Arc<Mutex<PttState>>,
     #[cfg(target_os = "linux")]
     wayland_portal_started: bool,
     #[cfg(target_os = "linux")]
@@ -249,8 +276,7 @@ impl HotkeyController {
         wake: WindowWake,
     ) -> Self {
         let enabled_flag = Arc::new(AtomicBool::new(enabled));
-        let ptt_mode_active = Arc::new(AtomicBool::new(talk_mode != TalkMode::VoiceActivity));
-        let ptt_vk = Arc::new(AtomicI32::new(parse_ptt_vk(ptt_spec)));
+        let ptt = Arc::new(Mutex::new(PttState::new(ptt_held, enabled, talk_mode, ptt_spec)));
 
         #[cfg(target_os = "linux")]
         if crate::platform::is_wayland() {
@@ -263,9 +289,7 @@ impl HotkeyController {
                 mute_id: Arc::new(AtomicU32::new(0)),
                 denoise_id: Arc::new(AtomicU32::new(0)),
                 ptt_id: Arc::new(AtomicU32::new(0)),
-                ptt_vk,
-                ptt_mode_active,
-                ptt_held,
+                ptt,
                 wayland_portal_started: false,
                 tx,
                 wake,
@@ -320,9 +344,7 @@ impl HotkeyController {
             let m_id = Arc::clone(&mute_id);
             let d_id = Arc::clone(&denoise_id);
             let p_id = Arc::clone(&ptt_id);
-            let p_vk = Arc::clone(&ptt_vk);
-            let p_mode = Arc::clone(&ptt_mode_active);
-            let p_held = Arc::clone(&ptt_held);
+            let ptt_bg = Arc::clone(&ptt);
             let flag_bg = Arc::clone(&enabled_flag);
             let _ = std::thread::Builder::new()
                 .name("clearwave-hotkeys".to_string())
@@ -330,7 +352,6 @@ impl HotkeyController {
                     let mut woke = false;
                     let mid = m_id.load(Ordering::Relaxed);
                     let did = d_id.load(Ordering::Relaxed);
-                    let pid = p_id.load(Ordering::Relaxed);
 
                     while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
                         if !flag_bg.load(Ordering::Relaxed) {
@@ -340,16 +361,17 @@ impl HotkeyController {
                             if mid != 0 && ev.id == mid {
                                 let _ = tx.send(HotkeyAction::ToggleMute);
                                 woke = true;
+                                continue;
                             } else if did != 0 && ev.id == did {
                                 let _ = tx.send(HotkeyAction::ToggleDenoise);
                                 woke = true;
-                            } else if pid != 0 && ev.id == pid {
-                                p_held.store(true, Ordering::Relaxed);
-                                woke = true;
+                                continue;
                             }
-                        } else if ev.state == HotKeyState::Released && pid != 0 && ev.id == pid {
-                            p_held.store(false, Ordering::Relaxed);
-                            woke = true;
+                        }
+                        let state = ptt_bg.lock().unwrap();
+                        let pid = p_id.load(Ordering::Relaxed);
+                        if pid != 0 && ev.id == pid {
+                            woke |= state.set(ev.state == HotKeyState::Pressed);
                         }
                     }
 
@@ -357,19 +379,8 @@ impl HotkeyController {
                     // (supports single keys, modifier keys, AND Mouse4 / Mouse5 side buttons!)
                     #[cfg(windows)]
                     {
-                        if p_mode.load(Ordering::Relaxed) {
-                            let vk = p_vk.load(Ordering::Relaxed);
-                            let pressed = crate::platform::is_virtual_key_pressed(vk);
-                            let prev = p_held.swap(pressed, Ordering::Relaxed);
-                            if prev != pressed {
-                                woke = true;
-                            }
-                        } else if p_held.swap(false, Ordering::Relaxed) {
-                            woke = true;
-                        }
+                        woke |= ptt_bg.lock().unwrap().poll(crate::platform::is_virtual_key_pressed);
                     }
-                    #[cfg(not(windows))]
-                    let _ = (&p_vk, &p_mode);
 
                     if woke {
                         wake.wake_from_bg();
@@ -398,9 +409,7 @@ impl HotkeyController {
             denoise_id,
             #[cfg(not(windows))]
             ptt_id,
-            ptt_vk,
-            ptt_mode_active,
-            ptt_held,
+            ptt,
             #[cfg(target_os = "linux")]
             wayland_portal_started: false,
             #[cfg(target_os = "linux")]
@@ -425,14 +434,14 @@ impl HotkeyController {
         let tx_portal = self.tx.clone();
         let wake_portal = self.wake.clone();
         let flag_portal = Arc::clone(&self.enabled);
-        let ptt_held = Arc::clone(&self.ptt_held);
+        let ptt = Arc::clone(&self.ptt);
         let specs = self.last_specs.clone();
         let _ = std::thread::Builder::new()
             .name("clearwave-wayland-hotkeys".to_string())
             .spawn(move || {
-                if let Err(err) =
-                    run_wayland_portal_hotkeys(flag_portal, ptt_held, specs, tx_portal, wake_portal)
-                {
+                let result = run_wayland_portal_hotkeys(flag_portal, &ptt, specs, tx_portal, wake_portal);
+                ptt.lock().unwrap().set(false);
+                if let Err(err) = result {
                     logger::info(
                         "HOTKEY",
                         format!(
@@ -453,13 +462,9 @@ impl HotkeyController {
         ptt_spec: &str,
         talk_mode: TalkMode,
     ) {
+        let mut state = self.ptt.lock().unwrap();
+        *state = PttState::new(Arc::clone(&state.held), enabled, talk_mode, ptt_spec);
         self.enabled.store(enabled, Ordering::Relaxed);
-        self.ptt_mode_active
-            .store(talk_mode != TalkMode::VoiceActivity, Ordering::Relaxed);
-        self.ptt_vk.store(parse_ptt_vk(ptt_spec), Ordering::Relaxed);
-        if talk_mode == TalkMode::VoiceActivity {
-            self.ptt_held.store(false, Ordering::Relaxed);
-        }
 
         #[cfg(target_os = "linux")]
         {
@@ -469,6 +474,7 @@ impl HotkeyController {
                 ptt_spec.to_string(),
             );
             if crate::platform::is_wayland() {
+                drop(state);
                 if enabled && !self.wayland_portal_started {
                     self.start_wayland_portal();
                 }
@@ -537,7 +543,7 @@ impl HotkeyController {
 #[cfg(target_os = "linux")]
 fn run_wayland_portal_hotkeys(
     enabled: Arc<AtomicBool>,
-    ptt_held: Arc<AtomicBool>,
+    ptt: &Mutex<PttState>,
     specs: (String, String, String),
     tx: Sender<HotkeyAction>,
     wake: WindowWake,
@@ -613,14 +619,14 @@ fn run_wayland_portal_hotkeys(
                         wake.wake_from_bg();
                     }
                     "push-to-talk" => {
-                        ptt_held.store(true, Ordering::Relaxed);
+                        ptt.lock().unwrap().set(true);
                         wake.wake_from_bg();
                     }
                     _ => {}
                 },
                 PortalEv::Deact(id) => {
                     if id == "push-to-talk" {
-                        ptt_held.store(false, Ordering::Relaxed);
+                        ptt.lock().unwrap().set(false);
                         wake.wake_from_bg();
                     }
                 }
@@ -633,6 +639,36 @@ fn run_wayland_portal_hotkeys(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ptt_requires_the_whole_chord_and_supports_punctuation() {
+        let held = Arc::new(AtomicBool::new(false));
+        let state = PttState::new(held.clone(), true, TalkMode::PushToTalk, "Ctrl+Shift+V");
+        assert!(!state.poll(|k| k == 0x56));
+        assert!(state.poll(|k| matches!(k, 0x11 | 0x10 | 0x56)));
+        assert!(held.load(Ordering::Relaxed));
+        assert!(state.poll(|k| k != 0x11));
+        assert!(!held.load(Ordering::Relaxed));
+        assert_eq!(parse_ptt_vk("Minus"), 0xBD);
+        assert_eq!(parse_ptt_vk("Equal"), 0xBB);
+        let invalid = PttState::new(held, true, TalkMode::PushToTalk, "bogus+V");
+        assert!(!invalid.poll(|_| true));
+    }
+
+    #[test]
+    fn disabling_or_rebinding_ptt_clears_held_without_release_event() {
+        let held = Arc::new(AtomicBool::new(false));
+        let state = PttState::new(held.clone(), true, TalkMode::PushToTalk, "F9");
+        assert!(state.set(true));
+        let disabled = PttState::new(held.clone(), false, TalkMode::PushToTalk, "F9");
+        assert!(!held.load(Ordering::Relaxed));
+        assert!(!disabled.set(true));
+        assert!(!disabled.poll(|_| true));
+        let state = PttState::new(held.clone(), true, TalkMode::PushToTalk, "F9");
+        assert!(state.set(true));
+        let _new = PttState::new(held.clone(), true, TalkMode::PushToTalk, "F8");
+        assert!(!held.load(Ordering::Relaxed));
+    }
 
     #[test]
     fn parses_custom_hotkey_and_ptt_bindings() {

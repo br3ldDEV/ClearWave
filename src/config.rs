@@ -279,6 +279,8 @@ pub struct CustomPreset {
 pub struct AppProfileRule {
     pub process_name: String,
     pub preset_name: String,
+    #[serde(default)]
+    pub custom_preset: bool,
     #[serde(default = "default_true")]
     pub enabled: bool,
 }
@@ -292,16 +294,19 @@ pub fn default_app_profile_rules() -> Vec<AppProfileRule> {
         AppProfileRule {
             process_name: "obs64".to_string(),
             preset_name: "stream".to_string(),
+            custom_preset: false,
             enabled: true,
         },
         AppProfileRule {
             process_name: "discord".to_string(),
             preset_name: "calls".to_string(),
+            custom_preset: false,
             enabled: true,
         },
         AppProfileRule {
             process_name: "cs2".to_string(),
             preset_name: "gaming".to_string(),
+            custom_preset: false,
             enabled: true,
         },
     ]
@@ -513,8 +518,8 @@ impl AppConfig {
 
     /// Applies either a built-in preset id (`calls`/`gaming`/`stream`) or a named custom preset.
     /// Returns `true` if a matching preset was found and applied.
-    pub fn apply_named_preset(&mut self, name: &str) -> bool {
-        if let Some(p) = Preset::from_id(name) {
+    pub fn apply_named_preset(&mut self, name: &str, custom: bool) -> bool {
+        if let Some(p) = Preset::from_id(name).filter(|_| !custom) {
             self.apply_preset(p);
             return true;
         }
@@ -564,24 +569,40 @@ impl AppConfig {
     }
 
     pub fn import_preset_json(&mut self, json: &str) -> Result<String, String> {
-        let trimmed = json.trim();
-        if let Ok(preset) = serde_json::from_str::<CustomPreset>(trimmed) {
-            let name = if preset.name.trim().is_empty() {
-                "Imported".to_string()
-            } else {
-                preset.name.trim().to_string()
-            };
-            self.apply_preset_settings(&preset.settings);
-            self.save_custom_preset(name.clone());
-            return Ok(name);
+        const INVALID: &str = "Invalid ClearWave preset JSON";
+        let value: serde_json::Value = serde_json::from_str(json).map_err(|_| INVALID)?;
+        let obj = value.as_object().ok_or(INVALID)?;
+        let (name, fields) = if obj.contains_key("name") || obj.contains_key("settings") {
+            // A malformed named preset must never fall back to default DSP settings.
+            if obj.len() != 2 {
+                return Err(INVALID.into());
+            }
+            let name = obj.get("name").and_then(|v| v.as_str()).ok_or(INVALID)?.trim();
+            let settings = obj.get("settings").and_then(|v| v.as_object()).ok_or(INVALID)?;
+            (if name.is_empty() { "Imported" } else { name }, settings)
+        } else {
+            ("Imported", obj)
+        };
+        // Partial legacy presets keep unspecified values, especially the activation mode.
+        let mut merged = serde_json::to_value(PresetSettings::from(&*self)).map_err(|_| INVALID)?;
+        if fields.is_empty() {
+            return Err(INVALID.into());
         }
-        if let Ok(settings) = serde_json::from_str::<PresetSettings>(trimmed) {
-            let name = "Imported".to_string();
-            self.apply_preset_settings(&settings);
-            self.save_custom_preset(name.clone());
-            return Ok(name);
+        for (key, value) in fields {
+            *merged.get_mut(key).ok_or(INVALID)? = value.clone();
         }
-        Err("Invalid ClearWave preset JSON".to_string())
+        let settings: PresetSettings = serde_json::from_value(merged).map_err(|_| INVALID)?;
+        self.apply_preset_settings(&settings);
+        self.save_custom_preset(name.to_owned());
+        Ok(name.to_owned())
+    }
+
+    pub fn persistent_settings(&self, before_profile: Option<&PresetSettings>) -> Self {
+        let mut cfg = self.clone();
+        if let Some(settings) = before_profile {
+            cfg.apply_preset_settings(settings);
+        }
+        cfg
     }
 
     pub fn config_path() -> PathBuf {
@@ -627,6 +648,56 @@ impl AppConfig {
 mod tests {
     use super::*;
     use crate::theme::{AccentPreset, ThemePreset, VisualizerStyle};
+
+    #[test]
+    fn malformed_import_does_not_change_ptt_or_saved_presets() {
+        let mut cfg = AppConfig {
+            talk_mode: TalkMode::PushToTalk,
+            ..AppConfig::default()
+        };
+        cfg.save_custom_preset("Imported".into());
+        let original = serde_json::to_value(&cfg).unwrap();
+        for json in [
+            r#"{"name":"bad","settings":{"mic_gain":"oops"}}"#,
+            r#"{"name":"bad"}"#,
+            r#"{"name":"bad","settings":{}}"#,
+            r#"{"unrelated":true}"#,
+            "{}",
+            "null",
+        ] {
+            assert!(cfg.import_preset_json(json).is_err(), "{json}");
+            assert_eq!(serde_json::to_value(&cfg).unwrap(), original);
+        }
+        cfg.import_preset_json(r#"{"mic_gain":0.75}"#).unwrap();
+        assert_eq!(cfg.mic_gain, 0.75);
+        assert_eq!(cfg.talk_mode, TalkMode::PushToTalk);
+    }
+
+    #[test]
+    fn custom_and_builtin_presets_with_the_same_name_are_independent() {
+        for name in ["Gaming", "Calls", "Stream", "Игры", "Созвоны", "Стрим"] {
+            let mut cfg = AppConfig { denoise: false, ..AppConfig::default() };
+            cfg.save_custom_preset(name.into());
+            assert!(cfg.apply_named_preset(name, false));
+            assert!(cfg.denoise);
+            assert!(cfg.apply_named_preset(name, true));
+            assert!(!cfg.denoise);
+        }
+    }
+
+    #[test]
+    fn auto_profile_is_not_persisted_but_unrelated_edits_are() {
+        let mut cfg = AppConfig::default();
+        let before = PresetSettings::from(&cfg);
+        cfg.apply_preset(Preset::Stream);
+        cfg.talk_mode = TalkMode::PushToMute;
+        cfg.monitor_gain = 0.25;
+        let saved = cfg.persistent_settings(Some(&before));
+        assert_eq!(PresetSettings::from(&saved), before);
+        assert_eq!(saved.monitor_gain, 0.25);
+        assert_eq!(cfg.talk_mode, TalkMode::PushToMute);
+        assert_eq!(cfg.persistent_settings(None).talk_mode, TalkMode::PushToMute);
+    }
 
     #[test]
     fn loads_v1_0_0_config_without_new_fields() {
