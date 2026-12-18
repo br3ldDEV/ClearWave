@@ -103,10 +103,9 @@ mod backend {
         let host = cpal::default_host();
         if !name.is_empty() {
             if let Ok(mut devs) = host.input_devices() {
-                if let Some(d) = devs.find(|d| d.name().ok().as_deref() == Some(name)) {
-                    return Some(d);
-                }
+                return devs.find(|d| d.name().ok().as_deref() == Some(name));
             }
+            return None;
         }
         host.default_input_device()
     }
@@ -115,10 +114,9 @@ mod backend {
         let host = cpal::default_host();
         if !name.is_empty() {
             if let Ok(mut devs) = host.output_devices() {
-                if let Some(d) = devs.find(|d| d.name().ok().as_deref() == Some(name)) {
-                    return Some(d);
-                }
+                return devs.find(|d| d.name().ok().as_deref() == Some(name));
             }
+            return None;
         }
         host.default_output_device()
     }
@@ -236,7 +234,7 @@ mod backend {
             }
         };
 
-        let mut mono_buf = Vec::<f32>::with_capacity(2048);
+        let mut mono_buf = Vec::<f32>::with_capacity(FRAME);
         let err_fn = move |err| {
             logger::error("AUDIO", format!("Output stream error: {err}"));
             if let Some(flag) = &stream_err {
@@ -248,12 +246,14 @@ mod backend {
             SampleFormat::F32 => dev.build_output_stream(
                 cfg,
                 move |data: &mut [f32], _| {
-                    let frames = data.len() / ch;
-                    fill_mono(frames, &mut mono_buf);
-                    for (i, frame) in data.chunks_exact_mut(ch).enumerate() {
-                        let s = mono_buf[i];
-                        for slot in frame.iter_mut() {
-                            *slot = s;
+                    for chunk in data.chunks_mut(FRAME * ch) {
+                        let frames = chunk.len() / ch;
+                        fill_mono(frames, &mut mono_buf);
+                        for (i, frame) in chunk.chunks_exact_mut(ch).enumerate() {
+                            let s = mono_buf[i];
+                            for slot in frame.iter_mut() {
+                                *slot = s;
+                            }
                         }
                     }
                 },
@@ -263,12 +263,14 @@ mod backend {
             SampleFormat::I16 => dev.build_output_stream(
                 cfg,
                 move |data: &mut [i16], _| {
-                    let frames = data.len() / ch;
-                    fill_mono(frames, &mut mono_buf);
-                    for (i, frame) in data.chunks_exact_mut(ch).enumerate() {
-                        let s = (mono_buf[i].clamp(-1.0, 1.0) * 32767.0) as i16;
-                        for slot in frame.iter_mut() {
-                            *slot = s;
+                    for chunk in data.chunks_mut(FRAME * ch) {
+                        let frames = chunk.len() / ch;
+                        fill_mono(frames, &mut mono_buf);
+                        for (i, frame) in chunk.chunks_exact_mut(ch).enumerate() {
+                            let s = (mono_buf[i].clamp(-1.0, 1.0) * 32767.0) as i16;
+                            for slot in frame.iter_mut() {
+                                *slot = s;
+                            }
                         }
                     }
                 },
@@ -278,13 +280,15 @@ mod backend {
             SampleFormat::U16 => dev.build_output_stream(
                 cfg,
                 move |data: &mut [u16], _| {
-                    let frames = data.len() / ch;
-                    fill_mono(frames, &mut mono_buf);
-                    for (i, frame) in data.chunks_exact_mut(ch).enumerate() {
-                        let s = ((mono_buf[i].clamp(-1.0, 1.0) * 32767.0) + 32768.0)
-                            .clamp(0.0, 65535.0) as u16;
-                        for slot in frame.iter_mut() {
-                            *slot = s;
+                    for chunk in data.chunks_mut(FRAME * ch) {
+                        let frames = chunk.len() / ch;
+                        fill_mono(frames, &mut mono_buf);
+                        for (i, frame) in chunk.chunks_exact_mut(ch).enumerate() {
+                            let s = ((mono_buf[i].clamp(-1.0, 1.0) * 32767.0) + 32768.0)
+                                .clamp(0.0, 65535.0) as u16;
+                            for slot in frame.iter_mut() {
+                                *slot = s;
+                            }
                         }
                     }
                 },
@@ -357,8 +361,8 @@ mod backend {
 
         let mut in_resampler = CubicResampler::new(in_sr, SR);
         let mut downmixer = StereoDownmixer::new();
-        let mut mono_tmp = Vec::<f32>::with_capacity(2048);
-        let mut resamp_tmp = Vec::<f32>::with_capacity(2048);
+        let mut mono_tmp = Vec::<f32>::with_capacity(FRAME);
+        let mut resamp_tmp = Vec::<f32>::with_capacity(FRAME * 4);
         let err_fn = move |err| {
             logger::error("AUDIO", format!("Input stream error: {err}"));
             stream_err.store(true, Ordering::Relaxed);
@@ -370,9 +374,11 @@ mod backend {
                 move |data: &[f32], _| {
                     downmixer
                         .set_mode(InputChannelMode::from_u8(channel_mode.load(Ordering::Relaxed)));
-                    downmixer.downmix_f32(data, in_ch, &mut mono_tmp);
-                    in_resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = in_prod.push_slice(&resamp_tmp);
+                    for chunk in data.chunks(FRAME * in_ch) {
+                        downmixer.downmix_f32(chunk, in_ch, &mut mono_tmp);
+                        in_resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = in_prod.push_slice(&resamp_tmp);
+                    }
                 },
                 err_fn,
                 None,
@@ -382,9 +388,11 @@ mod backend {
                 move |data: &[i16], _| {
                     downmixer
                         .set_mode(InputChannelMode::from_u8(channel_mode.load(Ordering::Relaxed)));
-                    downmixer.downmix_i16(data, in_ch, &mut mono_tmp);
-                    in_resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = in_prod.push_slice(&resamp_tmp);
+                    for chunk in data.chunks(FRAME * in_ch) {
+                        downmixer.downmix_i16(chunk, in_ch, &mut mono_tmp);
+                        in_resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = in_prod.push_slice(&resamp_tmp);
+                    }
                 },
                 err_fn,
                 None,
@@ -394,9 +402,11 @@ mod backend {
                 move |data: &[u16], _| {
                     downmixer
                         .set_mode(InputChannelMode::from_u8(channel_mode.load(Ordering::Relaxed)));
-                    downmixer.downmix_u16(data, in_ch, &mut mono_tmp);
-                    in_resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = in_prod.push_slice(&resamp_tmp);
+                    for chunk in data.chunks(FRAME * in_ch) {
+                        downmixer.downmix_u16(chunk, in_ch, &mut mono_tmp);
+                        in_resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = in_prod.push_slice(&resamp_tmp);
+                    }
                 },
                 err_fn,
                 None,
@@ -469,8 +479,8 @@ mod backend {
         let sr = cfg.sample_rate.0;
 
         let mut resampler = CubicResampler::new(sr, SR);
-        let mut mono_tmp = Vec::<f32>::with_capacity(2048);
-        let mut resamp_tmp = Vec::<f32>::with_capacity(2048);
+        let mut mono_tmp = Vec::<f32>::with_capacity(FRAME);
+        let mut resamp_tmp = Vec::<f32>::with_capacity(FRAME * 4);
         let err_fn = |err| logger::warn("AUDIO", format!("AEC loopback stream error: {err}"));
 
         // In cpal WASAPI, calling `build_input_stream` on an output device captures loopback audio!
@@ -478,13 +488,15 @@ mod backend {
             SampleFormat::F32 => dev.build_input_stream(
                 &cfg,
                 move |data: &[f32], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(ch) {
-                        let sum: f32 = frame.iter().copied().sum();
-                        mono_tmp.push(sum / ch as f32);
+                    for chunk in data.chunks(FRAME * ch) {
+                        mono_tmp.clear();
+                        for frame in chunk.chunks_exact(ch) {
+                            let sum: f32 = frame.iter().copied().sum();
+                            mono_tmp.push(sum / ch as f32);
+                        }
+                        resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = far_prod.push_slice(&resamp_tmp);
                     }
-                    resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = far_prod.push_slice(&resamp_tmp);
                 },
                 err_fn,
                 None,
@@ -492,13 +504,15 @@ mod backend {
             SampleFormat::I16 => dev.build_input_stream(
                 &cfg,
                 move |data: &[i16], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(ch) {
-                        let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
-                        mono_tmp.push(sum / ch as f32);
+                    for chunk in data.chunks(FRAME * ch) {
+                        mono_tmp.clear();
+                        for frame in chunk.chunks_exact(ch) {
+                            let sum: f32 = frame.iter().map(|&s| s as f32 / 32768.0).sum();
+                            mono_tmp.push(sum / ch as f32);
+                        }
+                        resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = far_prod.push_slice(&resamp_tmp);
                     }
-                    resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = far_prod.push_slice(&resamp_tmp);
                 },
                 err_fn,
                 None,
@@ -506,16 +520,18 @@ mod backend {
             SampleFormat::U16 => dev.build_input_stream(
                 &cfg,
                 move |data: &[u16], _| {
-                    mono_tmp.clear();
-                    for frame in data.chunks_exact(ch) {
-                        let sum: f32 = frame
-                            .iter()
-                            .map(|&s| (s as f32 / 65535.0) * 2.0 - 1.0)
-                            .sum();
-                        mono_tmp.push(sum / ch as f32);
+                    for chunk in data.chunks(FRAME * ch) {
+                        mono_tmp.clear();
+                        for frame in chunk.chunks_exact(ch) {
+                            let sum: f32 = frame
+                                .iter()
+                                .map(|&s| (s as f32 / 65535.0) * 2.0 - 1.0)
+                                .sum();
+                            mono_tmp.push(sum / ch as f32);
+                        }
+                        resampler.process(&mono_tmp, &mut resamp_tmp);
+                        let _ = far_prod.push_slice(&resamp_tmp);
                     }
-                    resampler.process(&mono_tmp, &mut resamp_tmp);
-                    let _ = far_prod.push_slice(&resamp_tmp);
                 },
                 err_fn,
                 None,
@@ -1074,11 +1090,11 @@ impl AudioEngine {
                 Ok((stream, prod, sr)) => {
                     self.live.out_sample_rate.store(sr, Ordering::Relaxed);
                     self.out_stream = Some(stream);
-                    *self.out_prod_slot.lock().unwrap() = Some(prod);
+                    *self.out_prod_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prod);
                 }
                 Err(err) => {
                     logger::error("AUDIO", format!("Output '{name}' failed: {err}"));
-                    *self.live.error.lock().unwrap() = err;
+                    *self.live.error.lock().unwrap_or_else(|e| e.into_inner()) = err;
                 }
             }
         } else {
@@ -1093,12 +1109,12 @@ impl AudioEngine {
                 1,
                 low_lat_buf,
                 None,
-                Some(Arc::clone(&self.live.stream_error_flag)),
+                None,
             ) {
                 Ok((stream, prod, sr)) => {
                     logger::debug("AUDIO", format!("Monitor opened: '{mon_name}' ({sr} Hz)"));
                     self.mon_stream = Some(stream);
-                    *self.mon_prod_slot.lock().unwrap() = Some(prod);
+                    *self.mon_prod_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(prod);
                 }
                 Err(err) => {
                     logger::warn("AUDIO", format!("Monitor '{mon_name}' failed: {err}"));
@@ -1132,7 +1148,7 @@ impl AudioEngine {
             Err(err) => {
                 logger::error("AUDIO", &err);
                 self.stop();
-                *self.live.error.lock().unwrap() = err;
+                *self.live.error.lock().unwrap_or_else(|e| e.into_inner()) = err;
                 return;
             }
         };
@@ -1191,14 +1207,15 @@ impl AudioEngine {
                             init_kind.label()
                         ),
                     );
-                    *live.error.lock().unwrap() = format!("Denoiser fallback: {err}");
+                    *live.error.lock().unwrap_or_else(|e| e.into_inner()) =
+                        format!("Denoiser fallback: {err}");
                     dsp_err_active = true;
                     active_kind = DenoiserKind::RnNoise;
                     Denoiser::create(DenoiserKind::RnNoise)
                         .unwrap_or_else(|_| Denoiser::create(DenoiserKind::SpectralSoft).unwrap())
                 }
             };
-            *live.active_engine.lock().unwrap() = active_kind;
+            *live.active_engine.lock().unwrap_or_else(|e| e.into_inner()) = active_kind;
 
             // Sample-accurate delay lines for Latency-Aligned Dry/Wet & Before/After WAV sync
             let mut dry_delay = SampleDelayLine::new(denoiser.delay_samples());
@@ -1246,6 +1263,9 @@ impl AudioEngine {
                 .map(|p| if p.denoise { p.denoise_mix.clamp(0.0, 1.0) } else { 0.0 })
                 .unwrap_or(1.0));
             let mut prev_mon_gain: f32 = init_p.as_ref().map(|p| p.monitor_gain).unwrap_or(1.0);
+            let mut prev_hpf_enabled: bool = init_p.as_ref().map(|p| p.hpf_enabled).unwrap_or(false);
+            let mut prev_eq_enabled: bool = init_p.as_ref().map(|p| p.eq_enabled).unwrap_or(false);
+            let mut prev_deesser_enabled: bool = init_p.as_ref().map(|p| p.deesser_enabled).unwrap_or(false);
             let mut wave_hist = [0.0f32; 48];
             let mut wave_idx = 0usize;
             let mut smooth_dsp_us: f32 = 0.0;
@@ -1268,7 +1288,7 @@ impl AudioEngine {
                     continue;
                 }
                 let t_frame = Instant::now();
-                let p = params.lock().unwrap().clone();
+                let p = params.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
                 // Hot-swap denoiser seamlessly if changed
                 if p.denoiser != active_kind && failed_kind != Some(p.denoiser) {
@@ -1284,9 +1304,9 @@ impl AudioEngine {
                             floor_db = None;
                             blocks_seen = 0;
                             comp.reset();
-                            *live.active_engine.lock().unwrap() = active_kind;
+                            *live.active_engine.lock().unwrap_or_else(|e| e.into_inner()) = active_kind;
                             if dsp_err_active {
-                                live.error.lock().unwrap().clear();
+                                live.error.lock().unwrap_or_else(|e| e.into_inner()).clear();
                                 dsp_err_active = false;
                             }
                             logger::info(
@@ -1304,7 +1324,7 @@ impl AudioEngine {
                                 "DSP",
                                 format!("Switch to {} failed: {err}", p.denoiser.label()),
                             );
-                            *live.error.lock().unwrap() = err;
+                            *live.error.lock().unwrap_or_else(|e| e.into_inner()) = err;
                             dsp_err_active = true;
                         }
                     }
@@ -1389,7 +1409,10 @@ impl AudioEngine {
                 if p.hpf_enabled {
                     hpf.set_cutoff(p.hpf_cutoff);
                     hpf.process_in_place(&mut clean_frame);
+                } else if prev_hpf_enabled {
+                    hpf.reset();
                 }
+                prev_hpf_enabled = p.hpf_enabled;
                 for s in clean_frame.iter_mut() {
                     *s = soft_headroom_guard(*s);
                 }
@@ -1522,15 +1545,22 @@ impl AudioEngine {
                 if p.eq_enabled {
                     eq.set_gains(p.eq_low_db, p.eq_mid_db, p.eq_high_db);
                     eq.process_in_place(&mut yd);
+                } else if prev_eq_enabled {
+                    eq.reset();
                 }
+                prev_eq_enabled = p.eq_enabled;
 
                 // 6b. Split-Band De-Esser
                 if p.deesser_enabled {
                     let de_gr = deesser.process_in_place(&mut yd, p.deesser_amount);
                     smooth_deesser_gr = smooth_deesser_gr * 0.7 + de_gr * 0.3;
                 } else {
+                    if prev_deesser_enabled {
+                        deesser.reset();
+                    }
                     smooth_deesser_gr *= 0.8;
                 }
+                prev_deesser_enabled = p.deesser_enabled;
                 live.deesser_gr_db_bits
                     .store(smooth_deesser_gr.to_bits(), Ordering::Relaxed);
 
@@ -1696,8 +1726,8 @@ impl AudioEngine {
         if let Some(h) = self.worker.take() {
             let _ = h.join();
         }
-        *self.out_prod_slot.lock().unwrap() = None;
-        *self.mon_prod_slot.lock().unwrap() = None;
+        *self.out_prod_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        *self.mon_prod_slot.lock().unwrap_or_else(|e| e.into_inner()) = None;
         self.out_stream = None;
         self.mon_stream = None;
         self.live
@@ -1710,15 +1740,15 @@ impl AudioEngine {
 
     pub fn start_recording(&self) {
         logger::info("USER", "Started 8s before/after recording");
-        self.live.rec_samples_raw.lock().unwrap().clear();
-        self.live.rec_samples_proc.lock().unwrap().clear();
+        self.live.rec_samples_raw.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.live.rec_samples_proc.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.live.rec_active.store(true, Ordering::SeqCst);
     }
 
     pub fn finish_recording(&self, path_raw: &Path, path_proc: &Path) -> bool {
         self.live.rec_active.store(false, Ordering::SeqCst);
-        let raw = std::mem::take(&mut *self.live.rec_samples_raw.lock().unwrap());
-        let proc_s = std::mem::take(&mut *self.live.rec_samples_proc.lock().unwrap());
+        let raw = std::mem::take(&mut *self.live.rec_samples_raw.lock().unwrap_or_else(|e| e.into_inner()));
+        let proc_s = std::mem::take(&mut *self.live.rec_samples_proc.lock().unwrap_or_else(|e| e.into_inner()));
         if raw.is_empty() {
             logger::warn("USER", "Recording finished with 0 samples");
             return false;
@@ -1752,13 +1782,13 @@ impl AudioEngine {
                 ),
             );
         }
-        *self.live.last_raw.lock().unwrap() = raw;
-        *self.live.last_proc.lock().unwrap() = proc_s;
+        *self.live.last_raw.lock().unwrap_or_else(|e| e.into_inner()) = raw;
+        *self.live.last_proc.lock().unwrap_or_else(|e| e.into_inner()) = proc_s;
         saved_ok
     }
 
     pub fn has_recording(&self) -> bool {
-        !self.live.last_raw.lock().unwrap().is_empty()
+        !self.live.last_raw.lock().unwrap_or_else(|e| e.into_inner()).is_empty()
     }
 
     pub fn is_playing(&self) -> bool {
@@ -1768,9 +1798,9 @@ impl AudioEngine {
     pub fn play_recording(&mut self, processed: bool) {
         self.stop_playback();
         let samples = if processed {
-            self.live.last_proc.lock().unwrap().clone()
+            self.live.last_proc.lock().unwrap_or_else(|e| e.into_inner()).clone()
         } else {
-            self.live.last_raw.lock().unwrap().clone()
+            self.live.last_raw.lock().unwrap_or_else(|e| e.into_inner()).clone()
         };
         if samples.is_empty() {
             return;

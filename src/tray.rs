@@ -58,6 +58,7 @@ pub struct TrayController {
     item_dn: tray_icon::menu::MenuItem,
     item_logs: tray_icon::menu::MenuItem,
     item_quit: tray_icon::menu::MenuItem,
+    stop_thread: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(not(target_os = "linux"))]
@@ -114,10 +115,15 @@ impl TrayController {
             }
         };
 
+static QUIT_WATCHDOG_SPAWNED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
         if tray.is_some() {
+            let stop_thread = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_bg = stop_thread.clone();
             let _ = std::thread::Builder::new()
                 .name("clearwave-tray".to_string())
-                .spawn(move || loop {
+                .spawn(move || while !stop_bg.load(std::sync::atomic::Ordering::Relaxed) {
                     while let Ok(ev) = MenuEvent::receiver().try_recv() {
                         if ev.id == id_open {
                             let _ = tx.send(TrayCommand::ShowWindow);
@@ -134,13 +140,17 @@ impl TrayController {
                         } else if ev.id == id_quit {
                             let _ = tx.send(TrayCommand::Quit);
                             wake.wake_from_bg();
-                            let _ = std::thread::Builder::new()
-                                .name("clearwave-tray-quit-watchdog".to_string())
-                                .spawn(|| {
-                                    std::thread::sleep(Duration::from_millis(2000));
-                                    crate::logger::flush();
-                                    std::process::exit(0);
-                                });
+                            if !QUIT_WATCHDOG_SPAWNED
+                                .swap(true, std::sync::atomic::Ordering::SeqCst)
+                            {
+                                let _ = std::thread::Builder::new()
+                                    .name("clearwave-tray-quit-watchdog".to_string())
+                                    .spawn(|| {
+                                        std::thread::sleep(Duration::from_millis(5000));
+                                        crate::logger::flush();
+                                        std::process::exit(0);
+                                    });
+                            }
                         }
                     }
                     let mut show_requested = false;
@@ -166,16 +176,27 @@ impl TrayController {
                     }
                     std::thread::sleep(Duration::from_millis(25));
                 });
-        }
-
-        Self {
-            tray,
-            state: Some(initial_state),
-            item_open,
-            item_mute,
-            item_dn,
-            item_logs,
-            item_quit,
+            Self {
+                tray,
+                state: Some(initial_state),
+                item_open,
+                item_mute,
+                item_dn,
+                item_logs,
+                item_quit,
+                stop_thread,
+            }
+        } else {
+            Self {
+                tray,
+                state: Some(initial_state),
+                item_open,
+                item_mute,
+                item_dn,
+                item_logs,
+                item_quit,
+                stop_thread: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            }
         }
     }
 
@@ -204,7 +225,16 @@ impl TrayController {
     }
 
     pub fn shutdown(&mut self) {
+        self.stop_thread
+            .store(true, std::sync::atomic::Ordering::SeqCst);
         self.tray = None;
+    }
+}
+
+#[cfg(not(target_os = "linux"))]
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }
 
@@ -328,14 +358,18 @@ impl ksni::Tray for LinuxTray {
                     let _ = this.tx.send(TrayCommand::Quit);
                     this.wake.wake_from_bg();
                     // Fallback for Wayland compositors that pause egui update() while minimized
-                    let _ = std::thread::Builder::new()
-                        .name("clearwave-quit-watchdog".to_string())
-                        .spawn(|| {
-                            std::thread::sleep(std::time::Duration::from_millis(1200));
-                            crate::audio::cleanup_platform_audio();
-                            crate::logger::flush();
-                            std::process::exit(0);
-                        });
+                    static LINUX_QUIT_WATCHDOG: std::sync::atomic::AtomicBool =
+                        std::sync::atomic::AtomicBool::new(false);
+                    if !LINUX_QUIT_WATCHDOG.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                        let _ = std::thread::Builder::new()
+                            .name("clearwave-quit-watchdog".to_string())
+                            .spawn(|| {
+                                std::thread::sleep(std::time::Duration::from_millis(3000));
+                                crate::audio::cleanup_platform_audio();
+                                crate::logger::flush();
+                                std::process::exit(0);
+                            });
+                    }
                 }),
                 ..Default::default()
             }
@@ -449,5 +483,12 @@ impl TrayController {
         if let Some(h) = self.handle.take() {
             h.shutdown();
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for TrayController {
+    fn drop(&mut self) {
+        self.shutdown();
     }
 }

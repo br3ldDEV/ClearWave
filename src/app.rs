@@ -143,6 +143,7 @@ pub struct ClearWaveApp {
     inputs: Vec<String>,
     outputs: Vec<String>,
     preferred_mic: String,
+    preferred_output: String,
     preferred_monitor: String,
     has_vbcable: bool,
     voice_fx_open: bool,
@@ -250,10 +251,14 @@ impl ClearWaveApp {
         if preferred_monitor.is_empty() || is_virtual_device_name(&preferred_monitor) {
             preferred_monitor = cfg.monitor.clone();
         }
+        let mut preferred_output = cfg.output.clone();
         if cfg.output.is_empty() {
             cfg.output = find_virtual_cable(&outputs).unwrap_or_default();
         } else if cfg.output != "__none__" && !outputs.contains(&cfg.output) {
             cfg.output = find_virtual_cable(&outputs).unwrap_or_default();
+        }
+        if preferred_output.is_empty() && cfg.output != "__none__" {
+            preferred_output = cfg.output.clone();
         }
 
         let mut engine = AudioEngine::new(&cfg);
@@ -396,6 +401,7 @@ impl ClearWaveApp {
             inputs,
             outputs,
             preferred_mic,
+            preferred_output,
             preferred_monitor,
             has_vbcable,
             voice_fx_open: false,
@@ -476,7 +482,12 @@ impl ClearWaveApp {
                 .unwrap_or_default();
         }
         self.cfg.monitor = select_monitor(&self.outputs, &self.preferred_monitor, default_output_name());
-        if self.cfg.output != "__none__" && !self.outputs.contains(&self.cfg.output) {
+        if self.preferred_output == "__none__" {
+            self.cfg.output = "__none__".to_string();
+        } else if !self.preferred_output.is_empty() && self.outputs.contains(&self.preferred_output)
+        {
+            self.cfg.output = self.preferred_output.clone();
+        } else if self.cfg.output != "__none__" && !self.outputs.contains(&self.cfg.output) {
             self.cfg.output = find_virtual_cable(&self.outputs).unwrap_or_default();
         }
         self.save_config();
@@ -487,6 +498,9 @@ impl ClearWaveApp {
         let mut saved = self.cfg.persistent_settings(self.pre_auto_settings.as_ref());
         if !self.preferred_mic.is_empty() {
             saved.mic.clone_from(&self.preferred_mic);
+        }
+        if !self.preferred_output.is_empty() {
+            saved.output.clone_from(&self.preferred_output);
         }
         if !self.preferred_monitor.is_empty() {
             saved.monitor.clone_from(&self.preferred_monitor);
@@ -715,10 +729,13 @@ impl ClearWaveApp {
                                 || (self.cfg.mic.is_empty() && !cur_in.is_empty())
                                 || (self.cfg.output != "__none__"
                                     && !self.cfg.output.is_empty()
-                                    && !cur_out.contains(&self.cfg.output));
+                                    && !cur_out.contains(&self.cfg.output))
+                                || (self.cfg.output.is_empty() && has_virtual_cable(&cur_out));
                             let monitor_changed = (!self.cfg.monitor.is_empty()
                                 && !cur_out.contains(&self.cfg.monitor))
-                                || (self.cfg.monitor != self.preferred_monitor
+                                || (!self.preferred_monitor.is_empty()
+                                    && !is_virtual_device_name(&self.preferred_monitor)
+                                    && self.cfg.monitor != self.preferred_monitor
                                     && cur_out.contains(&self.preferred_monitor))
                                 || (self.cfg.monitor.is_empty()
                                     && cur_out.iter().any(|d| !is_virtual_device_name(d)));
@@ -748,10 +765,10 @@ impl ClearWaveApp {
                                 Some((proc_name, preset_name, custom)) => {
                                     let had_pre = self.pre_auto_settings.is_some();
                                     let snapshot = PresetSettings::from(&self.cfg);
+                                    if !had_pre {
+                                        self.pre_auto_settings = Some(snapshot);
+                                    }
                                     if self.apply_named_preset_live(&preset_name, custom) {
-                                        if !had_pre {
-                                            self.pre_auto_settings = Some(snapshot);
-                                        }
                                         logger::info(
                                             "APP",
                                             format!(
@@ -760,6 +777,8 @@ impl ClearWaveApp {
                                         );
                                         self.active_auto_profile =
                                             Some((proc_name, preset_name, custom));
+                                    } else if !had_pre {
+                                        self.pre_auto_settings = None;
                                     }
                                 }
                                 None => {
@@ -859,7 +878,7 @@ impl ClearWaveApp {
         let rounded = self.cfg.ui.corners != CornerStyle::Sharp;
         let border_col = if eff_muted || feedback_detected {
             pal.red
-        } else if self.cfg.voice_changer_enabled {
+        } else if self.cfg.voice_changer_enabled || self.rec_started.is_some() {
             pal.accent
         } else {
             pal.border
@@ -973,9 +992,9 @@ impl eframe::App for ClearWaveApp {
         let visual_muted = muted || eff_muted;
         let feedback_detected = self.engine.live.feedback_detected.load(Ordering::Relaxed);
         let latency_ms = self.engine.live.latency_ms();
-        let active_engine = *self.engine.live.active_engine.lock().unwrap();
-        let waveform = *self.engine.live.waveform.lock().unwrap();
-        let err_msg = self.engine.live.error.lock().unwrap().clone();
+        let active_engine = *self.engine.live.active_engine.lock().unwrap_or_else(|e| e.into_inner());
+        let waveform = *self.engine.live.waveform.lock().unwrap_or_else(|e| e.into_inner());
+        let err_msg = self.engine.live.error.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
         // Update meter physics & mascot animation (NaN-safe, frame-rate independent)
         let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
@@ -1077,14 +1096,25 @@ impl eframe::App for ClearWaveApp {
 
         // Handle interactive hotkey capture if active (safe against modals & text inputs)
         if !self.advanced_open || self.logs_open || self.wizard_open {
-            self.capturing_hotkey = None;
+            if self.capturing_hotkey.take().is_some() {
+                self.sync_hotkeys();
+            }
         }
         if let Some(target) = self.capturing_hotkey {
+            self.hotkeys.rebind(
+                false,
+                &self.cfg.hotkey_mute,
+                &self.cfg.hotkey_denoise,
+                &self.cfg.hotkey_voice_changer,
+                &self.cfg.hotkey_ptt,
+                self.cfg.talk_mode,
+            );
             if !ctx.wants_keyboard_input() {
                 if let Some(captured) = capture_egui_hotkey(ctx) {
                     match captured {
                         CapturedHotkey::Cancel => {
                             self.capturing_hotkey = None;
+                            self.sync_hotkeys();
                         }
                         CapturedHotkey::Bound(spec) => {
                             match target {
@@ -1602,7 +1632,7 @@ impl ClearWaveApp {
                             {
                                 if let Err(err) = ensure_virtual_device() {
                                     logger::error("AUDIO", &err);
-                                    *self.engine.live.error.lock().unwrap() = err;
+                                    *self.engine.live.error.lock().unwrap_or_else(|e| e.into_inner()) = err;
                                 }
                                 self.refresh_devices();
                             }
@@ -2126,6 +2156,7 @@ impl ClearWaveApp {
                             .selectable_value(&mut self.cfg.output, "__none__".to_string(), t.no_out)
                             .changed()
                         {
+                            self.preferred_output = "__none__".to_string();
                             dev_changed = true;
                         }
                         for d in &self.outputs {
@@ -2133,6 +2164,7 @@ impl ClearWaveApp {
                                 .selectable_value(&mut self.cfg.output, d.clone(), d)
                                 .changed()
                             {
+                                self.preferred_output = self.cfg.output.clone();
                                 dev_changed = true;
                             }
                         }
@@ -2160,7 +2192,9 @@ impl ClearWaveApp {
                                 .selectable_value(&mut self.cfg.monitor, d.clone(), d)
                                 .changed()
                             {
-                                self.preferred_monitor = self.cfg.monitor.clone();
+                                if !is_virtual_device_name(&self.cfg.monitor) {
+                                    self.preferred_monitor = self.cfg.monitor.clone();
+                                }
                                 dev_changed = true;
                             }
                         }
@@ -2871,6 +2905,7 @@ impl ClearWaveApp {
                                     self.preferred_mic = real_mic;
                                 } else {
                                     self.cfg.output = "__none__".to_string();
+                                    self.preferred_output = "__none__".to_string();
                                 }
                                 self.engine.live.set_muted(false, false);
                                 self.save_config();
@@ -2879,6 +2914,7 @@ impl ClearWaveApp {
                             Some(FeedbackRisk::OutputEqualsMonitor) => {
                                 self.cfg.output = find_virtual_cable(&self.outputs)
                                     .unwrap_or_else(|| "__none__".to_string());
+                                self.preferred_output = self.cfg.output.clone();
                                 self.save_config();
                                 self.restart_audio();
                             }
@@ -2978,6 +3014,14 @@ impl ClearWaveApp {
                 if let Some(i) = del_idx {
                     let deleted_name = self.cfg.custom_presets[i].name.clone();
                     self.cfg.custom_presets.remove(i);
+                    self.cfg.app_profile_rules.retain(|r| {
+                        !(r.custom_preset && r.preset_name.eq_ignore_ascii_case(&deleted_name))
+                    });
+                    if self.active_auto_profile.as_ref().is_some_and(|(_, p, c)| {
+                        *c && p.eq_ignore_ascii_case(&deleted_name)
+                    }) {
+                        self.restore_auto_profile();
+                    }
                     if self.new_rule_preset.1
                         && self.new_rule_preset.0.eq_ignore_ascii_case(&deleted_name)
                     {

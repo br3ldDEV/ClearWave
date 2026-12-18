@@ -35,7 +35,10 @@ pub fn parse_hotkey(spec: &str) -> Option<HotKey> {
             "alt" => mods |= Modifiers::ALT,
             "super" | "win" | "meta" | "cmd" => mods |= Modifiers::SUPER,
             other => {
-                key_code = parse_key_code(other);
+                if key_code.is_some() {
+                    return None;
+                }
+                key_code = Some(parse_key_code(other)?);
             }
         }
     }
@@ -200,11 +203,18 @@ struct PttState {
 impl PttState {
     fn new(held: Arc<AtomicBool>, enabled: bool, mode: TalkMode, spec: &str) -> Self {
         held.store(false, Ordering::Relaxed);
+        #[cfg(any(windows, test))]
+        let keys: Vec<i32> = spec
+            .split('+')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(parse_ptt_vk)
+            .collect();
         Self {
             held,
             enabled: enabled && mode != TalkMode::VoiceActivity && !spec.trim().is_empty(),
             #[cfg(any(windows, test))]
-            keys: spec.split('+').map(parse_ptt_vk).collect(),
+            keys,
         }
     }
 
@@ -215,7 +225,9 @@ impl PttState {
 
     #[cfg(any(windows, test))]
     fn poll(&self, pressed: impl Fn(i32) -> bool) -> bool {
-        self.set(self.enabled && self.keys.iter().all(|&vk| vk != 0 && pressed(vk)))
+        let all_down =
+            self.enabled && !self.keys.is_empty() && self.keys.iter().all(|&vk| vk != 0 && pressed(vk));
+        self.set(all_down)
     }
 }
 
@@ -276,13 +288,20 @@ fn to_wayland_trigger(spec: &str, fallback: &str) -> String {
             "super" | "win" | "meta" | "cmd" => out.push_str("<Super>"),
             "" => {}
             other => {
+                if key.is_some() {
+                    return fallback.to_string();
+                }
                 if let Some(sym) = to_xkb_keysym(other) {
                     key = Some(sym.to_string());
                 } else if other.len() == 1 {
                     let b = other.as_bytes()[0];
                     if b.is_ascii_lowercase() || b.is_ascii_digit() {
                         key = Some(other.to_string());
+                    } else {
+                        return fallback.to_string();
                     }
+                } else {
+                    return fallback.to_string();
                 }
             }
         }
@@ -313,7 +332,7 @@ impl PortalCancel {
 
     fn cancel(&self) {
         self.cancelled.store(true, Ordering::Release);
-        if let Some(w) = self.waker.lock().unwrap().take() {
+        if let Some(w) = self.waker.lock().unwrap_or_else(|e| e.into_inner()).take() {
             w.wake();
         }
     }
@@ -337,7 +356,7 @@ impl std::future::Future for WaitCancel {
         if self.0.is_cancelled() {
             return std::task::Poll::Ready(());
         }
-        *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+        *self.0.waker.lock().unwrap_or_else(|e| e.into_inner()) = Some(cx.waker().clone());
         if self.0.is_cancelled() {
             std::task::Poll::Ready(())
         } else {
@@ -362,6 +381,8 @@ pub struct HotkeyController {
     ptt: Arc<Mutex<PttState>>,
     #[cfg(target_os = "linux")]
     wayland_portal_gen: Arc<AtomicU32>,
+    #[cfg(target_os = "linux")]
+    wayland_portal_alive: Arc<AtomicBool>,
     #[cfg(target_os = "linux")]
     wayland_portal_cancel: Option<Arc<PortalCancel>>,
     #[cfg(target_os = "linux")]
@@ -414,6 +435,7 @@ impl HotkeyController {
                 ptt_id: Arc::new(AtomicU32::new(0)),
                 ptt,
                 wayland_portal_gen: Arc::new(AtomicU32::new(0)),
+                wayland_portal_alive: Arc::new(AtomicBool::new(false)),
                 wayland_portal_cancel: None,
                 wayland_portal_specs: None,
                 tx,
@@ -525,7 +547,7 @@ impl HotkeyController {
                             }
                             #[cfg(not(windows))]
                             {
-                                let state = ptt_bg.lock().unwrap();
+                                let state = ptt_bg.lock().unwrap_or_else(|e| e.into_inner());
                                 let pid = p_id.load(Ordering::Relaxed);
                                 if pid != 0 && ev.id == pid {
                                     woke |= state.set(ev.state == HotKeyState::Pressed);
@@ -538,7 +560,10 @@ impl HotkeyController {
                     // (supports single keys, modifier keys, AND Mouse4 / Mouse5 side buttons!)
                     #[cfg(windows)]
                     {
-                        woke |= ptt_bg.lock().unwrap().poll(crate::platform::is_virtual_key_pressed);
+                        woke |= ptt_bg
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .poll(crate::platform::is_virtual_key_pressed);
                     }
 
                     if woke {
@@ -565,6 +590,8 @@ impl HotkeyController {
             #[cfg(target_os = "linux")]
             wayland_portal_gen: Arc::new(AtomicU32::new(0)),
             #[cfg(target_os = "linux")]
+            wayland_portal_alive: Arc::new(AtomicBool::new(false)),
+            #[cfg(target_os = "linux")]
             wayland_portal_cancel: None,
             #[cfg(target_os = "linux")]
             wayland_portal_specs: None,
@@ -585,6 +612,7 @@ impl HotkeyController {
     #[cfg(target_os = "linux")]
     fn start_wayland_portal(&mut self) {
         if self.wayland_portal_cancel.is_some()
+            && self.wayland_portal_alive.load(Ordering::Acquire)
             && self.wayland_portal_specs.as_ref() == Some(&self.last_specs)
         {
             return;
@@ -596,12 +624,14 @@ impl HotkeyController {
         let cancel = PortalCancel::new();
         self.wayland_portal_cancel = Some(Arc::clone(&cancel));
         self.wayland_portal_specs = Some(self.last_specs.clone());
+        self.wayland_portal_alive.store(true, Ordering::Release);
 
         let tx_portal = self.tx.clone();
         let wake_portal = self.wake.clone();
         let flag_portal = Arc::clone(&self.enabled);
         let ptt = Arc::clone(&self.ptt);
         let gen_counter = Arc::clone(&self.wayland_portal_gen);
+        let alive_flag = Arc::clone(&self.wayland_portal_alive);
         let specs = self.last_specs.clone();
         let _ = std::thread::Builder::new()
             .name("clearwave-wayland-hotkeys".to_string())
@@ -615,7 +645,8 @@ impl HotkeyController {
                     cancel,
                 );
                 if gen_counter.load(Ordering::Acquire) == generation {
-                    ptt.lock().unwrap().set(false);
+                    alive_flag.store(false, Ordering::Release);
+                    ptt.lock().unwrap_or_else(|e| e.into_inner()).set(false);
                 }
                 if let Err(err) = result {
                     logger::info(
@@ -639,7 +670,7 @@ impl HotkeyController {
         ptt_spec: &str,
         talk_mode: TalkMode,
     ) {
-        let mut state = self.ptt.lock().unwrap();
+        let mut state = self.ptt.lock().unwrap_or_else(|e| e.into_inner());
         *state = PttState::new(Arc::clone(&state.held), enabled, talk_mode, ptt_spec);
         self.enabled.store(enabled, Ordering::Relaxed);
 
@@ -655,6 +686,12 @@ impl HotkeyController {
                 drop(state);
                 if enabled {
                     self.start_wayland_portal();
+                } else {
+                    if let Some(cancel) = self.wayland_portal_cancel.take() {
+                        cancel.cancel();
+                    }
+                    self.wayland_portal_alive.store(false, Ordering::Release);
+                    self.wayland_portal_specs = None;
                 }
                 return;
             }
@@ -850,14 +887,14 @@ fn run_wayland_portal_hotkeys(
                         wake.wake_from_bg();
                     }
                     "push-to-talk" => {
-                        ptt.lock().unwrap().set(true);
+                        ptt.lock().unwrap_or_else(|e| e.into_inner()).set(true);
                         wake.wake_from_bg();
                     }
                     _ => {}
                 },
                 PortalEv::Deact(id) => {
                     if id == "push-to-talk" {
-                        ptt.lock().unwrap().set(false);
+                        ptt.lock().unwrap_or_else(|e| e.into_inner()).set(false);
                         wake.wake_from_bg();
                     }
                 }

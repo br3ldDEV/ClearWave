@@ -239,8 +239,8 @@ impl StereoDownmixer {
         let mut sum_r = 0.0f32;
         let frames = data.len() / ch;
         for frame in data.chunks_exact(ch) {
-            sum_l += frame[0].abs();
-            sum_r += frame[1].abs();
+            sum_l += if frame[0].is_finite() { frame[0].abs() } else { 0.0 };
+            sum_r += if frame[1].is_finite() { frame[1].abs() } else { 0.0 };
         }
         let inv_n = 1.0 / frames.max(1) as f32;
         self.update_weights(sum_l * inv_n, sum_r * inv_n);
@@ -347,8 +347,16 @@ impl StereoDownmixer {
     }
 
     fn update_weights(&mut self, avg_l: f32, avg_r: f32) {
-        self.env_l = self.env_l * 0.92 + avg_l * 0.08;
-        self.env_r = self.env_r * 0.92 + avg_r * 0.08;
+        if !self.env_l.is_finite() {
+            self.env_l = 0.0;
+        }
+        if !self.env_r.is_finite() {
+            self.env_r = 0.0;
+        }
+        let al = if avg_l.is_finite() { avg_l } else { 0.0 };
+        let ar = if avg_r.is_finite() { avg_r } else { 0.0 };
+        self.env_l = self.env_l * 0.92 + al * 0.08;
+        self.env_r = self.env_r * 0.92 + ar * 0.08;
         const ACTIVE_FLOOR: f32 = 1e-4;
         let (target_l, target_r) = if self.env_l > ACTIVE_FLOOR && self.env_l > self.env_r * 4.5 {
             (1.0, 0.0)
@@ -453,6 +461,11 @@ impl Biquad {
         self.set_coeffs(b0, b1, b2, a0, a1, a2);
     }
 
+    fn reset(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
     fn set_low_pass(&mut self, freq_hz: f64, q: f64) {
         let w0 = 2.0 * std::f64::consts::PI * freq_hz / (SR as f64);
         let cos_w0 = w0.cos();
@@ -510,6 +523,9 @@ impl HighPassFilter {
     }
 
     pub fn set_cutoff(&mut self, cutoff_hz: f32) {
+        if !cutoff_hz.is_finite() {
+            return;
+        }
         let c = cutoff_hz.clamp(20.0, 300.0);
         if (c - self.cutoff).abs() < 0.2 {
             return;
@@ -517,6 +533,10 @@ impl HighPassFilter {
         self.cutoff = c;
         self.bq
             .set_high_pass(c as f64, std::f64::consts::FRAC_1_SQRT_2);
+    }
+
+    pub fn reset(&mut self) {
+        self.bq.reset();
     }
 
     pub fn process_in_place(&mut self, buf: &mut [f32]) {
@@ -576,6 +596,12 @@ impl VoiceEq {
         }
     }
 
+    pub fn reset(&mut self) {
+        self.low.reset();
+        self.mid.reset();
+        self.high.reset();
+    }
+
     pub fn process_in_place(&mut self, buf: &mut [f32]) {
         if self.low_db.abs() >= 0.05 {
             self.low.process_in_place(buf);
@@ -613,6 +639,15 @@ impl DeEsser {
             cut_db: 0.0,
             last_shelf_db: 0.0,
         }
+    }
+
+    pub fn reset(&mut self) {
+        self.hp_sidechain.reset();
+        self.shelf = Biquad::identity();
+        self.env_sib = 0.0;
+        self.env_full = 0.0;
+        self.cut_db = 0.0;
+        self.last_shelf_db = 0.0;
     }
 
     /// Processes `buf` in place with `amount` in `0.0..=1.0`.
@@ -1942,9 +1977,10 @@ impl CubicResampler {
             self.pos += self.ratio;
         }
         let consume = (self.pos.floor() as usize).saturating_sub(1);
-        if consume > 0 && consume <= self.buf.len() {
-            self.buf.drain(..consume);
-            self.pos -= consume as f64;
+        if consume > 0 {
+            let drain = consume.min(self.buf.len());
+            self.buf.drain(..drain);
+            self.pos -= drain as f64;
         }
     }
 }

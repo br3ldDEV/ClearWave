@@ -322,21 +322,35 @@ pub fn autostart_get() -> bool {
 pub fn autostart_set(enable: bool) {
     use windows_sys::Win32::Foundation::ERROR_SUCCESS;
     use windows_sys::Win32::System::Registry::{
-        RegCloseKey, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY, HKEY_CURRENT_USER,
-        KEY_SET_VALUE, REG_SZ,
+        RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
+        HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
     };
     let subkey = to_wide(RUN_KEY);
     let val = to_wide(APP_VALUE);
     let mut hkey: HKEY = std::ptr::null_mut();
     unsafe {
-        if RegOpenKeyExW(
-            HKEY_CURRENT_USER,
-            subkey.as_ptr(),
-            0,
-            KEY_SET_VALUE,
-            &mut hkey,
-        ) != ERROR_SUCCESS
-        {
+        let rc = if enable {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                std::ptr::null(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                std::ptr::null(),
+                &mut hkey,
+                std::ptr::null_mut(),
+            )
+        } else {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                subkey.as_ptr(),
+                0,
+                KEY_SET_VALUE,
+                &mut hkey,
+            )
+        };
+        if rc != ERROR_SUCCESS {
             return;
         }
         if enable {
@@ -374,7 +388,12 @@ pub fn autostart_set(enable: bool) {
             .filter(|s| !s.is_empty())
             .or_else(|| std::env::current_exe().ok().map(|p| p.display().to_string()))
             .unwrap_or_else(|| "clearwave".to_string());
-        let escaped = exe.replace('\\', "\\\\").replace('"', "\\\"");
+        let escaped = exe
+            .replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace('$', "\\$")
+            .replace('`', "\\`")
+            .replace('%', "%%");
         let desktop = format!(
             "[Desktop Entry]\n\
              Type=Application\n\
@@ -404,18 +423,38 @@ const SHOW_EVENT_NAME: &str = "Local\\ClearWaveAppShowWindowEvent";
 
 #[cfg(target_os = "linux")]
 fn linux_runtime_dir() -> PathBuf {
-    std::env::var("XDG_RUNTIME_DIR")
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let uid = unsafe { libc::geteuid() };
+    if let Some(dir) = std::env::var("XDG_RUNTIME_DIR")
         .ok()
         .filter(|s| !s.is_empty())
         .map(PathBuf::from)
-        .filter(|p| p.is_dir())
-        .unwrap_or_else(std::env::temp_dir)
+    {
+        if std::fs::symlink_metadata(&dir).is_ok_and(|m| m.is_dir() && m.uid() == uid) {
+            return dir;
+        }
+    }
+    let fallback = std::env::temp_dir().join(format!("clearwave-runtime-{uid}"));
+    let _ = std::fs::create_dir(&fallback);
+    if let Ok(meta) = std::fs::symlink_metadata(&fallback) {
+        if meta.is_dir() && meta.uid() == uid {
+            let _ = std::fs::set_permissions(&fallback, std::fs::Permissions::from_mode(0o700));
+            return fallback;
+        }
+    }
+    fallback
 }
 
 #[cfg(target_os = "linux")]
 fn linux_ipc_socket_path() -> PathBuf {
     let uid = unsafe { libc::geteuid() };
     linux_runtime_dir().join(format!("clearwave-{uid}.sock"))
+}
+
+pub enum AcquireResult {
+    Acquired(SingleInstance),
+    AlreadyRunning,
+    Error(String),
 }
 
 /// Prevents launching duplicate instances of ClearWave and wakes the existing window if hidden.
@@ -426,7 +465,7 @@ pub struct SingleInstance {
 
 #[cfg(windows)]
 impl SingleInstance {
-    pub fn acquire() -> Option<Self> {
+    pub fn acquire() -> AcquireResult {
         use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_ALREADY_EXISTS};
         use windows_sys::Win32::System::Threading::{
             CreateMutexW, OpenEventW, SetEvent, EVENT_MODIFY_STATE,
@@ -436,7 +475,8 @@ impl SingleInstance {
         unsafe {
             let h = CreateMutexW(std::ptr::null(), 1, name.as_ptr());
             if h.is_null() {
-                return None;
+                let err = GetLastError();
+                return AcquireResult::Error(format!("CreateMutexW failed (win32 error {err})"));
             }
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 CloseHandle(h);
@@ -449,9 +489,9 @@ impl SingleInstance {
                     SetEvent(ev);
                     CloseHandle(ev);
                 }
-                return None;
+                return AcquireResult::AlreadyRunning;
             }
-            Some(Self { handle: h })
+            AcquireResult::Acquired(Self { handle: h })
         }
     }
 }
@@ -501,23 +541,39 @@ pub struct SingleInstance {
 
 #[cfg(target_os = "linux")]
 impl SingleInstance {
-    pub fn acquire() -> Option<Self> {
+    pub fn acquire() -> AcquireResult {
         use std::fs::OpenOptions;
         use std::io::Write;
+        use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
         use std::os::unix::io::AsRawFd;
         use std::os::unix::net::UnixStream;
 
         let lock_dir = linux_runtime_dir();
         let uid = unsafe { libc::geteuid() };
+        if let Ok(meta) = std::fs::symlink_metadata(&lock_dir) {
+            if !meta.is_dir() || meta.uid() != uid {
+                return AcquireResult::Error("Runtime lock directory ownership check failed".to_string());
+            }
+        }
         let lock_path = lock_dir.join(format!("clearwave-{uid}.lock"));
         let sock_path = linux_ipc_socket_path();
 
-        let file = OpenOptions::new()
+        let file = match OpenOptions::new()
             .create(true)
             .read(true)
             .write(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW)
             .open(&lock_path)
-            .ok()?;
+        {
+            Ok(f) => f,
+            Err(e) => return AcquireResult::Error(format!("Failed to open lock file: {e}")),
+        };
+        if let Ok(meta) = file.metadata() {
+            if meta.uid() != uid {
+                return AcquireResult::Error("Lock file ownership check failed".to_string());
+            }
+        }
 
         let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
         if rc != 0 {
@@ -526,9 +582,9 @@ impl SingleInstance {
                 let _ = stream.set_write_timeout(Some(std::time::Duration::from_millis(250)));
                 let _ = stream.write_all(b"SHOW\n");
             }
-            return None;
+            return AcquireResult::AlreadyRunning;
         }
-        Some(Self {
+        AcquireResult::Acquired(Self {
             _file: file,
             sock_path,
         })
@@ -544,13 +600,21 @@ impl Drop for SingleInstance {
 
 #[cfg(target_os = "linux")]
 pub fn spawn_show_listener(on_show: impl Fn() + Send + 'static) {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
     use std::os::unix::net::UnixListener;
 
+    let uid = unsafe { libc::geteuid() };
     let sock_path = linux_ipc_socket_path();
+    if let Ok(meta) = std::fs::symlink_metadata(&sock_path) {
+        if meta.uid() != uid {
+            return;
+        }
+    }
     let _ = std::fs::remove_file(&sock_path);
     let Ok(listener) = UnixListener::bind(&sock_path) else {
         return;
     };
+    let _ = std::fs::set_permissions(&sock_path, std::fs::Permissions::from_mode(0o600));
     let _ = std::thread::Builder::new()
         .name("clearwave-ipc".to_string())
         .spawn(move || {
@@ -567,8 +631,8 @@ pub struct SingleInstance;
 
 #[cfg(not(any(windows, target_os = "linux")))]
 impl SingleInstance {
-    pub fn acquire() -> Option<Self> {
-        Some(Self)
+    pub fn acquire() -> AcquireResult {
+        AcquireResult::Acquired(Self)
     }
 }
 
@@ -598,6 +662,7 @@ pub struct WindowWake {
 struct WindowsWakeInner {
     hwnd: isize,
     hidden_hint: std::sync::atomic::AtomicBool,
+    stop: std::sync::atomic::AtomicBool,
     schedule: std::sync::Mutex<Option<std::time::Instant>>,
     cv: std::sync::Condvar,
 }
@@ -648,6 +713,7 @@ impl WindowWake {
             let inner = Arc::new(WindowsWakeInner {
                 hwnd,
                 hidden_hint: AtomicBool::new(false),
+                stop: AtomicBool::new(false),
                 schedule: Mutex::new(None),
                 cv: Condvar::new(),
             });
@@ -657,11 +723,17 @@ impl WindowWake {
                 let _ = std::thread::Builder::new()
                     .name("clearwave-win-wake".to_string())
                     .spawn(move || {
-                        let mut guard = worker_inner.schedule.lock().unwrap();
-                        loop {
+                        let mut guard = worker_inner
+                            .schedule
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner());
+                        while !worker_inner.stop.load(std::sync::atomic::Ordering::Relaxed) {
                             match *guard {
                                 None => {
-                                    guard = worker_inner.cv.wait(guard).unwrap();
+                                    guard = worker_inner
+                                        .cv
+                                        .wait(guard)
+                                        .unwrap_or_else(|e| e.into_inner());
                                 }
                                 Some(deadline) => {
                                     let now = std::time::Instant::now();
@@ -669,11 +741,16 @@ impl WindowWake {
                                         *guard = None;
                                         drop(guard);
                                         win_send_hidden_paint(worker_inner.hwnd);
-                                        guard = worker_inner.schedule.lock().unwrap();
+                                        guard = worker_inner
+                                            .schedule
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
                                     } else {
                                         let wait_for = deadline.saturating_duration_since(now);
-                                        let (next_guard, _) =
-                                            worker_inner.cv.wait_timeout(guard, wait_for).unwrap();
+                                        let (next_guard, _) = worker_inner
+                                            .cv
+                                            .wait_timeout(guard, wait_for)
+                                            .unwrap_or_else(|e| e.into_inner());
                                         guard = next_guard;
                                     }
                                 }

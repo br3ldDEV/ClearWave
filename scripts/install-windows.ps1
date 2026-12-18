@@ -55,7 +55,7 @@ if ($PSScriptRoot) {
 }
 
 $Installed = $false
-$InstalledVersion = "1.4.1"
+$InstalledVersion = "1.4.2"
 
 # 1. Use local release binary if running from source tree
 if (-not $FromSource -and $LocalExe) {
@@ -123,7 +123,11 @@ if (-not $Installed) {
 # Verify DSP self-test
 Write-Info "Проверка DSP-движков..."
 & $ExePath --selftest
+$SelftestExit = $LASTEXITCODE
 Remove-Item -Path "selftest.log" -ErrorAction SilentlyContinue
+if ($SelftestExit -ne 0) {
+    throw "DSP self-test завершился с ошибкой (код $SelftestExit)."
+}
 
 # Create Start Menu & Desktop shortcuts
 $Wsh = New-Object -ComObject WScript.Shell
@@ -145,13 +149,17 @@ if (-not $NoDesktopShortcut) {
 
 # Save uninstaller and register in Windows Installed Apps (per-user, no admin required)
 $UninstallerPath = Join-Path $InstallDir "uninstall.ps1"
+$EscStartMenu = $StartMenuShortcut.Replace("'", "''")
+$EscDesktop = $DesktopShortcut.Replace("'", "''")
+$EscUninstallReg = $UninstallRegPath.Replace("'", "''")
+$EscInstallDir = $InstallDir.Replace("'", "''")
 @"
 Get-Process -Name "clearwave" -ErrorAction SilentlyContinue | Stop-Process -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "$StartMenuShortcut" -Force -ErrorAction SilentlyContinue
-Remove-Item -Path "$DesktopShortcut" -Force -ErrorAction SilentlyContinue
-Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\Run" -Name "ClearWave" -ErrorAction SilentlyContinue
-Remove-Item -Path "$UninstallRegPath" -Force -ErrorAction SilentlyContinue
-Start-Process powershell -WindowStyle Hidden -ArgumentList "-NoProfile -Command `"Start-Sleep 1; Remove-Item -Path '$InstallDir' -Recurse -Force -ErrorAction SilentlyContinue`""
+Remove-Item -LiteralPath '$EscStartMenu' -Force -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath '$EscDesktop' -Force -ErrorAction SilentlyContinue
+Remove-ItemProperty -Path 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run' -Name 'ClearWave' -ErrorAction SilentlyContinue
+Remove-Item -LiteralPath '$EscUninstallReg' -Force -ErrorAction SilentlyContinue
+Start-Process powershell -WindowStyle Hidden -ArgumentList '-NoProfile', '-Command', "Start-Sleep 1; Remove-Item -LiteralPath '$EscInstallDir' -Recurse -Force -ErrorAction SilentlyContinue"
 "@ | Set-Content -Path $UninstallerPath -Encoding UTF8
 
 New-Item -Path $UninstallRegPath -Force | Out-Null

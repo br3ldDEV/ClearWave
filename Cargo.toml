@@ -1,6 +1,6 @@
 [package]
 name = "clearwave"
-version = "1.4.1"
+version = "1.4.2"
 edition = "2021"
 description = "Ultra-low-latency native Rust microphone noise suppression & Voice Changer (DeepFilterNet3 + RNNoise + Spectral)"
 

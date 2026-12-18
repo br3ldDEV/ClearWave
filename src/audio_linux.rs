@@ -156,7 +156,10 @@ fn query_snapshot(mainloop: &mut Mainloop, ctx: &mut Context) -> Result<DeviceCa
                     .unwrap_or_default();
             }
         });
-        wait_op(mainloop, &op, Duration::from_secs(2));
+        let ok1 = wait_op(mainloop, &op, Duration::from_secs(2));
+        if !ok1 {
+            return Err("PulseAudio get_server_info timed out or failed".to_string());
+        }
     }
 
     // 2. Sources (microphones)
@@ -182,7 +185,10 @@ fn query_snapshot(mainloop: &mut Mainloop, ctx: &mut Context) -> Result<DeviceCa
                 }
             }
         });
-        wait_op(mainloop, &op, Duration::from_secs(2));
+        let ok2 = wait_op(mainloop, &op, Duration::from_secs(2));
+        if !ok2 {
+            return Err("PulseAudio get_source_info_list timed out or failed".to_string());
+        }
     }
 
     // 3. Sinks (outputs + virtual sink)
@@ -207,13 +213,16 @@ fn query_snapshot(mainloop: &mut Mainloop, ctx: &mut Context) -> Result<DeviceCa
                 }
             }
         });
-        wait_op(mainloop, &op, Duration::from_secs(2));
+        let ok3 = wait_op(mainloop, &op, Duration::from_secs(2));
+        if !ok3 {
+            return Err("PulseAudio get_sink_info_list timed out or failed".to_string());
+        }
     }
 
     let (default_source_pa, default_sink_pa, server_name) =
-        server_info_slot.lock().unwrap().clone();
-    let sources = raw_sources.lock().unwrap().clone();
-    let sinks = raw_sinks.lock().unwrap().clone();
+        server_info_slot.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sources = raw_sources.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let sinks = raw_sinks.lock().unwrap_or_else(|e| e.into_inner()).clone();
 
     let has_virtual_sink = sinks.iter().any(|(n, _)| n == VIRTUAL_SINK_NAME);
     let has_virtual_source = sources.iter().any(|(n, _, _)| n == VIRTUAL_SOURCE_NAME);
@@ -301,7 +310,7 @@ fn unload_stale_modules(mainloop: &mut Mainloop, ctx: &mut Context) {
     }
 
     // Unload in reverse order (remap-source first, then null-sink)
-    let mut ids = stale_ids.lock().unwrap().clone();
+    let mut ids = stale_ids.lock().unwrap_or_else(|e| e.into_inner()).clone();
     ids.sort_unstable();
     ids.reverse();
     for id in ids {
@@ -354,7 +363,7 @@ pub fn ensure_virtual_device() -> Result<(), String> {
             });
             wait_op(mainloop, &op, Duration::from_secs(2));
         }
-        let sink_mod_id = *sink_id_slot.lock().unwrap();
+        let sink_mod_id = *sink_id_slot.lock().unwrap_or_else(|e| e.into_inner());
         if sink_mod_id.is_none() {
             return Err("Failed to load module-null-sink in PipeWire/PulseAudio".to_string());
         }
@@ -381,7 +390,7 @@ pub fn ensure_virtual_device() -> Result<(), String> {
             });
             wait_op(mainloop, &op, Duration::from_secs(2));
         }
-        let src_mod_id = *src_id_slot.lock().unwrap();
+        let src_mod_id = *src_id_slot.lock().unwrap_or_else(|e| e.into_inner());
         if src_mod_id.is_none() {
             // Roll back sink module if remap source failed
             if let Some(id) = sink_mod_id {
@@ -481,11 +490,7 @@ pub fn list_input_devices() -> Vec<String> {
 }
 
 pub fn list_output_devices() -> Vec<String> {
-    // Catalog is usually just refreshed by list_input_devices(); refresh if empty
-    let need_refresh = catalog().lock().map(|c| c.outputs.is_empty()).unwrap_or(true);
-    if need_refresh {
-        refresh_catalog();
-    }
+    refresh_catalog();
     catalog()
         .lock()
         .map(|c| c.outputs.iter().map(|(label, _)| label.clone()).collect())
@@ -715,6 +720,9 @@ pub fn open_input_stream(
                 Some(&attr_stereo),
             ) {
                 Ok(s) => {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let _ = init_tx.send(Ok(()));
                     (s, 2usize)
                 }
@@ -729,6 +737,9 @@ pub fn open_input_stream(
                     Some(&attr_mono),
                 ) {
                     Ok(s) => {
+                        if stop_bg.load(Ordering::Relaxed) {
+                            return;
+                        }
                         let _ = init_tx.send(Ok(()));
                         (s, 1usize)
                     }
@@ -1076,6 +1087,9 @@ pub fn open_output_sink(
                 Some(&attr),
             ) {
                 Ok(s) => {
+                    if stop_bg.load(Ordering::Relaxed) {
+                        return;
+                    }
                     let _ = init_tx.send(Ok(()));
                     s
                 }
@@ -1163,6 +1177,10 @@ pub fn open_playback_stream(
     play_active: Arc<AtomicBool>,
 ) -> Option<PlaybackHandle> {
     let pa_dev = resolve_output_pa_name(mon_name);
+    if !mon_name.is_empty() && pa_dev.is_none() {
+        play_active.store(false, Ordering::Relaxed);
+        return None;
+    }
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
     let stop_bg = Arc::clone(&stop);

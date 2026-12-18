@@ -38,8 +38,14 @@ fn main() -> eframe::Result<()> {
 
     // Prevent launching duplicate instances (signals existing instance to show its window)
     let _single = match platform::SingleInstance::acquire() {
-        Some(guard) => guard,
-        None => return Ok(()),
+        platform::AcquireResult::Acquired(guard) => guard,
+        platform::AcquireResult::AlreadyRunning => return Ok(()),
+        platform::AcquireResult::Error(err) => {
+            logger::init();
+            logger::error("APP", format!("SingleInstance failed: {err}"));
+            eprintln!("ClearWave SingleInstance error: {err}");
+            std::process::exit(1);
+        }
     };
 
     updater::cleanup_old_binaries();

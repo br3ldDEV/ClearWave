@@ -19,6 +19,7 @@ pub struct ReleaseInfo {
     pub download_url: Option<String>,
     pub asset_name: Option<String>,
     pub asset_size: u64,
+    pub sha256sums_url: Option<String>,
     pub can_self_update: bool,
 }
 
@@ -66,18 +67,75 @@ pub fn parse_semver(raw: &str) -> Option<(u64, u64, u64)> {
     parse_semver_full(raw).map(|(maj, min, pat, _)| (maj, min, pat))
 }
 
-fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, bool)> {
-    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PreIdent {
+    Num(u64),
+    Str(String),
+}
+
+fn parse_semver_full(raw: &str) -> Option<(u64, u64, u64, Vec<PreIdent>)> {
+    let trimmed = raw.trim();
+    let trimmed = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
     let without_build = trimmed.split('+').next()?;
-    let (core, is_prerelease) = match without_build.split_once('-') {
-        Some((c, pre)) => (c, !pre.is_empty()),
-        None => (without_build, false),
+    let (core, pre_str) = match without_build.split_once('-') {
+        Some((c, pre)) => {
+            if pre.is_empty() {
+                return None;
+            }
+            (c, Some(pre))
+        }
+        None => (without_build, None),
     };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next().unwrap_or("0").parse::<u64>().ok()?;
     let patch = parts.next().unwrap_or("0").parse::<u64>().ok()?;
-    Some((major, minor, patch, is_prerelease))
+    if parts.next().is_some() {
+        return None;
+    }
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        for ident in p.split('.') {
+            if ident.is_empty() {
+                return None;
+            }
+            if ident.chars().all(|c| c.is_ascii_digit()) {
+                pre.push(PreIdent::Num(ident.parse::<u64>().ok()?));
+            } else if ident
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+            {
+                pre.push(PreIdent::Str(ident.to_string()));
+            } else {
+                return None;
+            }
+        }
+    }
+    Some((major, minor, patch, pre))
+}
+
+fn cmp_prerelease(a: &[PreIdent], b: &[PreIdent]) -> std::cmp::Ordering {
+    match (a.is_empty(), b.is_empty()) {
+        (true, true) => return std::cmp::Ordering::Equal,
+        (true, false) => return std::cmp::Ordering::Greater,
+        (false, true) => return std::cmp::Ordering::Less,
+        (false, false) => {}
+    }
+    for (x, y) in a.iter().zip(b.iter()) {
+        let ord = match (x, y) {
+            (PreIdent::Num(nx), PreIdent::Num(ny)) => nx.cmp(ny),
+            (PreIdent::Num(_), PreIdent::Str(_)) => std::cmp::Ordering::Less,
+            (PreIdent::Str(_), PreIdent::Num(_)) => std::cmp::Ordering::Greater,
+            (PreIdent::Str(sx), PreIdent::Str(sy)) => sx.cmp(sy),
+        };
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
+        }
+    }
+    a.len().cmp(&b.len())
 }
 
 /// Returns `true` if `candidate` is strictly newer than `current`.
@@ -87,11 +145,98 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
             match (n_maj, n_min, n_pat).cmp(&(c_maj, c_min, c_pat)) {
                 std::cmp::Ordering::Greater => true,
                 std::cmp::Ordering::Less => false,
-                // Stable release is newer than a prerelease of the same version
-                std::cmp::Ordering::Equal => c_pre && !n_pre,
+                std::cmp::Ordering::Equal => {
+                    cmp_prerelease(&n_pre, &c_pre) == std::cmp::Ordering::Greater
+                }
             }
         }
         _ => false,
+    }
+}
+
+fn validate_https_url(url: &str, allowed_hosts: &[&str]) -> Result<(), String> {
+    if url.is_empty() || url.starts_with('-') || url.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        return Err("Invalid update URL".to_string());
+    }
+    let rest = url
+        .strip_prefix("https://")
+        .ok_or_else(|| "Update URL must use HTTPS".to_string())?;
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = if authority.contains('@') {
+        return Err("Update URL must not contain userinfo".to_string());
+    } else {
+        authority.split(':').next().unwrap_or("").to_ascii_lowercase()
+    };
+    if !allowed_hosts.iter().any(|h| host == *h) {
+        return Err(format!("Disallowed update host: {host}"));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn escape_ps_single_quoted(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for ch in s.chars() {
+        match ch {
+            '\'' | '\u{2018}' | '\u{2019}' | '\u{201A}' | '\u{201B}' => {
+                out.push(ch);
+                out.push(ch);
+            }
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn create_private_update_dir() -> Result<PathBuf, String> {
+    let base = std::env::temp_dir();
+    let pid = std::process::id();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    for attempt in 0u32..16 {
+        let dir = base.join(format!("clearwave-update-{pid}-{nanos:x}-{attempt}"));
+        match std::fs::create_dir(&dir) {
+            Ok(()) => {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ = std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o700));
+                }
+                return Ok(dir);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(format!("Failed to create temp dir: {e}")),
+        }
+    }
+    Err("Failed to create unique temp dir for update".to_string())
+}
+
+struct TempDirGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempDirGuard {
+    fn new(path: PathBuf) -> Self {
+        Self { path: Some(path) }
+    }
+
+    fn path(&self) -> &Path {
+        self.path.as_deref().unwrap_or_else(|| Path::new(""))
+    }
+
+    #[cfg(windows)]
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_dir_all(p);
+        }
     }
 }
 
@@ -175,7 +320,13 @@ pub fn perform_self_update_async(info: ReleaseInfo, tx: Sender<UpdateEvent>, wak
             }
 
             send(UpdateEvent::Progress(UpdateStage::Downloading));
-            match download_verify_and_stage(&url, info.asset_name.as_deref(), &send) {
+            match download_verify_and_stage(
+                &url,
+                info.asset_name.as_deref(),
+                info.asset_size,
+                info.sha256sums_url.as_deref(),
+                &send,
+            ) {
                 Ok(()) => {
                     logger::info(
                         "UPDATE",
@@ -204,26 +355,43 @@ fn fetch_latest_release() -> Result<Option<ReleaseInfo>, String> {
                 return Ok(None);
             }
 
-            let version = gh
-                .tag_name
-                .trim()
-                .trim_start_matches(['v', 'V'])
+            let version = gh.tag_name.trim();
+            let version = version
+                .strip_prefix('v')
+                .or_else(|| version.strip_prefix('V'))
+                .unwrap_or(version)
                 .to_string();
             let asset = pick_platform_asset(&gh.assets);
-            let can_self_update = asset.is_some() && is_current_exe_writable();
+            let validated_dl = asset
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| {
+                    validate_https_url(u, &["github.com", "objects.githubusercontent.com"]).is_ok()
+                });
+            let validated_sums = gh
+                .assets
+                .iter()
+                .find(|a| a.name.eq_ignore_ascii_case("SHA256SUMS.txt"))
+                .map(|a| a.browser_download_url.clone())
+                .filter(|u| {
+                    validate_https_url(u, &["github.com", "objects.githubusercontent.com"]).is_ok()
+                });
+            let can_self_update = validated_dl.is_some() && is_current_exe_writable();
 
             Ok(Some(ReleaseInfo {
                 version,
                 tag_name: gh.tag_name,
-                html_url: if gh.html_url.is_empty() {
+                html_url: if gh.html_url.is_empty()
+                    || validate_https_url(&gh.html_url, &["github.com"]).is_err()
+                {
                     RELEASES_PAGE_URL.to_string()
                 } else {
                     gh.html_url
                 },
                 body: gh.body,
-                download_url: asset.map(|a| a.browser_download_url.clone()),
+                download_url: validated_dl,
                 asset_name: asset.map(|a| a.name.clone()),
                 asset_size: asset.map(|a| a.size).unwrap_or(0),
+                sha256sums_url: validated_sums,
                 can_self_update,
             }))
         }
@@ -276,14 +444,19 @@ fn fetch_latest_release_via_redirect() -> Result<Option<ReleaseInfo>, String> {
     if !is_newer_version(CURRENT_VERSION, &tag_name) {
         return Ok(None);
     }
-    let version = tag_name
-        .trim()
-        .trim_start_matches(['v', 'V'])
+    let version = tag_name.trim();
+    let version = version
+        .strip_prefix('v')
+        .or_else(|| version.strip_prefix('V'))
+        .unwrap_or(version)
         .to_string();
     let asset_name = default_platform_asset_name(&version);
     let download_url = asset_name.as_ref().map(|name| {
         format!("https://github.com/br3ldDEV/ClearWave/releases/download/{tag_name}/{name}")
     });
+    let sha256sums_url = Some(format!(
+        "https://github.com/br3ldDEV/ClearWave/releases/download/{tag_name}/SHA256SUMS.txt"
+    ));
     let can_self_update = download_url.is_some() && is_current_exe_writable();
 
     Ok(Some(ReleaseInfo {
@@ -294,11 +467,13 @@ fn fetch_latest_release_via_redirect() -> Result<Option<ReleaseInfo>, String> {
         download_url,
         asset_name,
         asset_size: 0,
+        sha256sums_url,
         can_self_update,
     }))
 }
 
 fn http_resolve_redirect(url: &str) -> Result<String, String> {
+    validate_https_url(url, &["github.com", "api.github.com"])?;
     let ua = format!("ClearWave/{CURRENT_VERSION}");
 
     #[cfg(windows)]
@@ -307,6 +482,10 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "8",
             "--max-time",
@@ -317,6 +496,7 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
             "NUL",
             "-w",
             "%{url_effective}",
+            "--",
             url,
         ]);
         if let Ok(out) = cmd.output() {
@@ -327,7 +507,7 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
                 }
             }
         }
-        let esc_url = url.replace('\'', "''");
+        let esc_url = escape_ps_single_quoted(url);
         let ps_script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
@@ -352,6 +532,10 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "8",
             "--max-time",
@@ -362,6 +546,7 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
             "/dev/null",
             "-w",
             "%{url_effective}",
+            "--",
             url,
         ]);
         match cmd.output() {
@@ -378,27 +563,29 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
                 wget.args([
                     "--spider",
                     "-S",
+                    "--https-only",
                     "--timeout=15",
                     &format!("--user-agent={ua}"),
+                    "--",
                     url,
                 ]);
                 let out = wget
                     .output()
                     .map_err(|e| format!("Neither curl nor wget succeeded: {e}"))?;
                 let stderr = String::from_utf8_lossy(&out.stderr);
+                let mut latest_match: Option<String> = None;
                 for line in stderr.lines() {
                     let trimmed = line.trim();
-                    if let Some(loc) = trimmed
-                        .strip_prefix("Location:")
-                        .or_else(|| trimmed.strip_prefix("location:"))
-                    {
-                        let candidate = loc.trim().split_whitespace().next().unwrap_or("");
-                        if candidate.contains("/releases/tag/") {
-                            return Ok(candidate.to_string());
+                    if let Some((name, value)) = trimmed.split_once(':') {
+                        if name.eq_ignore_ascii_case("location") {
+                            let candidate = value.trim().split_whitespace().next().unwrap_or("");
+                            if candidate.contains("/releases/tag/") {
+                                latest_match = Some(candidate.to_string());
+                            }
                         }
                     }
                 }
-                Err("Could not determine latest release redirect".to_string())
+                latest_match.ok_or_else(|| "Could not determine latest release redirect".to_string())
             }
         }
     }
@@ -476,6 +663,7 @@ fn configure_hidden(cmd: &mut Command) {
 }
 
 fn http_get_text(url: &str) -> Result<String, String> {
+    validate_https_url(url, &["api.github.com", "github.com"])?;
     let ua = format!("ClearWave/{CURRENT_VERSION}");
 
     #[cfg(windows)]
@@ -484,6 +672,10 @@ fn http_get_text(url: &str) -> Result<String, String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "8",
             "--max-time",
@@ -492,6 +684,7 @@ fn http_get_text(url: &str) -> Result<String, String> {
             "Accept: application/vnd.github+json",
             "-A",
             &ua,
+            "--",
             url,
         ]);
         if let Ok(out) = cmd.output() {
@@ -507,7 +700,7 @@ fn http_get_text(url: &str) -> Result<String, String> {
             });
         }
         // Fallback to PowerShell if curl.exe is unavailable
-        let esc_url = url.replace('\'', "''");
+        let esc_url = escape_ps_single_quoted(url);
         let ps_script = format!(
             "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
              [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
@@ -532,6 +725,10 @@ fn http_get_text(url: &str) -> Result<String, String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fsSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "8",
             "--max-time",
@@ -540,6 +737,7 @@ fn http_get_text(url: &str) -> Result<String, String> {
             "Accept: application/vnd.github+json",
             "-A",
             &ua,
+            "--",
             url,
         ]);
         match cmd.output() {
@@ -561,9 +759,11 @@ fn http_get_text(url: &str) -> Result<String, String> {
                 configure_hidden(&mut wget);
                 wget.args([
                     "-qO-",
+                    "--https-only",
                     "--timeout=15",
                     "--header=Accept: application/vnd.github+json",
                     &format!("--user-agent={ua}"),
+                    "--",
                     url,
                 ]);
                 let out = wget
@@ -580,6 +780,7 @@ fn http_get_text(url: &str) -> Result<String, String> {
 }
 
 fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
+    validate_https_url(url, &["github.com", "objects.githubusercontent.com"])?;
     let ua = format!("ClearWave/{CURRENT_VERSION}");
     let dest_str = dest.to_string_lossy().to_string();
 
@@ -589,6 +790,10 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -597,6 +802,7 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
             &ua,
             "-o",
             &dest_str,
+            "--",
             url,
         ]);
         if let Ok(out) = cmd.output() {
@@ -606,8 +812,8 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
             return Err(format!("Download failed: {stderr}"));
         }
-        let esc_url = url.replace('\'', "''");
-        let esc_dest = dest_str.replace('\'', "''");
+        let esc_url = escape_ps_single_quoted(url);
+        let esc_dest = escape_ps_single_quoted(&dest_str);
         let ps_script = format!(
             "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
              Invoke-WebRequest -UseBasicParsing -TimeoutSec 180 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}'}} -OutFile '{esc_dest}'"
@@ -631,6 +837,10 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
         configure_hidden(&mut cmd);
         cmd.args([
             "-fSL",
+            "--proto",
+            "=https",
+            "--proto-redir",
+            "=https",
             "--connect-timeout",
             "15",
             "--max-time",
@@ -639,6 +849,7 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
             &ua,
             "-o",
             &dest_str,
+            "--",
             url,
         ]);
         match cmd.output() {
@@ -655,10 +866,12 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
                 configure_hidden(&mut wget);
                 wget.args([
                     "-q",
+                    "--https-only",
                     "--timeout=180",
                     &format!("--user-agent={ua}"),
                     "-O",
                     &dest_str,
+                    "--",
                     url,
                 ]);
                 let out = wget
@@ -698,30 +911,137 @@ fn relaunch_flags() -> Vec<&'static str> {
     flags
 }
 
+fn parse_sha256sum_for_asset(manifest: &str, asset_name: &str) -> Option<String> {
+    let target = sanitize_asset_name(Some(asset_name));
+    for line in manifest.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let mut parts = trimmed.split_whitespace();
+        let hash = parts.next()?;
+        let name = parts.next()?.trim_start_matches('*');
+        if hash.len() == 64
+            && hash.bytes().all(|b| b.is_ascii_hexdigit())
+            && sanitize_asset_name(Some(name)).eq_ignore_ascii_case(target)
+        {
+            return Some(hash.to_ascii_lowercase());
+        }
+    }
+    None
+}
+
+fn compute_file_sha256(path: &Path) -> Result<String, String> {
+    #[cfg(windows)]
+    {
+        let mut cmd = Command::new("certutil.exe");
+        configure_hidden(&mut cmd);
+        cmd.args(["-hashfile"]).arg(path).arg("SHA256");
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run certutil.exe for SHA-256: {e}"))?;
+        if !out.status.success() {
+            return Err("certutil.exe failed to compute SHA-256".to_string());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        for line in stdout.lines() {
+            let candidate: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if candidate.len() == 64 && candidate.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Ok(candidate.to_ascii_lowercase());
+            }
+        }
+        Err("Failed to parse certutil.exe SHA-256 output".to_string())
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = Command::new("sha256sum");
+        configure_hidden(&mut cmd);
+        cmd.arg(path);
+        let out = cmd
+            .output()
+            .map_err(|e| format!("Failed to run sha256sum: {e}"))?;
+        if !out.status.success() {
+            return Err("sha256sum failed".to_string());
+        }
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let hash = stdout
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            Ok(hash)
+        } else {
+            Err("Failed to parse sha256sum output".to_string())
+        }
+    }
+}
+
 fn download_verify_and_stage(
     url: &str,
     asset_name: Option<&str>,
+    expected_size: u64,
+    sha256sums_url: Option<&str>,
     send: &dyn Fn(UpdateEvent),
 ) -> Result<(), String> {
-    let tmp_dir = std::env::temp_dir().join(format!("clearwave-update-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp_dir);
-    std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
+    validate_https_url(url, &["github.com", "objects.githubusercontent.com"])?;
+    #[allow(unused_mut)]
+    let mut tmp_guard = TempDirGuard::new(create_private_update_dir()?);
+    let tmp_dir = tmp_guard.path().to_path_buf();
 
     let dl_name = sanitize_asset_name(asset_name);
     let dl_path = tmp_dir.join(dl_name);
     http_download_file(url, &dl_path)?;
 
-    let meta = std::fs::metadata(&dl_path)
+    let meta = std::fs::symlink_metadata(&dl_path)
         .map_err(|e| format!("Downloaded file missing: {e}"))?;
+    if !meta.file_type().is_file() {
+        return Err("Downloaded update path is not a regular file".to_string());
+    }
     if meta.len() < 500_000 {
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!(
             "Downloaded file unexpectedly small ({} bytes)",
             meta.len()
         ));
     }
+    if expected_size > 0 && meta.len() != expected_size {
+        return Err(format!(
+            "Downloaded file size mismatch (expected {expected_size}, got {})",
+            meta.len()
+        ));
+    }
 
     send(UpdateEvent::Progress(UpdateStage::Verifying));
+
+    if let Some(sums_url) = sha256sums_url {
+        let sums_path = tmp_dir.join("SHA256SUMS.txt");
+        match http_download_file(sums_url, &sums_path) {
+            Ok(()) => {
+                let manifest = std::fs::read_to_string(&sums_path)
+                    .map_err(|e| format!("Failed to read SHA256SUMS.txt: {e}"))?;
+                if let Some(expected_hash) = parse_sha256sum_for_asset(&manifest, dl_name) {
+                    let actual_hash = compute_file_sha256(&dl_path)?;
+                    if actual_hash != expected_hash {
+                        return Err(format!(
+                            "SHA-256 checksum mismatch for {dl_name} (expected {expected_hash}, got {actual_hash})"
+                        ));
+                    }
+                    logger::info("UPDATE", format!("SHA-256 verified for {dl_name}"));
+                } else {
+                    logger::warn(
+                        "UPDATE",
+                        format!("SHA256SUMS.txt did not contain entry for {dl_name}"),
+                    );
+                }
+            }
+            Err(err) => {
+                logger::warn(
+                    "UPDATE",
+                    format!("SHA256SUMS.txt unavailable ({err}); continuing with size + selftest"),
+                );
+            }
+        }
+    }
 
     #[cfg(target_os = "linux")]
     let new_binary = {
@@ -736,13 +1056,13 @@ fn download_verify_and_stage(
             .map_err(|e| format!("Failed to run tar: {e}"))?;
         if !out.status.success() {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            let _ = std::fs::remove_dir_all(&tmp_dir);
             return Err(format!("Failed to extract archive: {stderr}"));
         }
         let candidate = tmp_dir.join("clearwave-linux-x86_64").join("clearwave");
-        if !candidate.is_file() {
-            let _ = std::fs::remove_dir_all(&tmp_dir);
-            return Err("Extracted archive does not contain clearwave binary".to_string());
+        let cand_meta = std::fs::symlink_metadata(&candidate)
+            .map_err(|_| "Extracted archive does not contain clearwave binary".to_string())?;
+        if !cand_meta.file_type().is_file() {
+            return Err("Extracted clearwave binary is not a regular file".to_string());
         }
         use std::os::unix::fs::PermissionsExt;
         let _ = std::fs::set_permissions(&candidate, std::fs::Permissions::from_mode(0o755));
@@ -764,7 +1084,6 @@ fn download_verify_and_stage(
         .map_err(|e| format!("Failed to verify downloaded binary: {e}"))?;
     if !test_out.status.success() {
         let stderr = String::from_utf8_lossy(&test_out.stderr).trim().to_string();
-        let _ = std::fs::remove_dir_all(&tmp_dir);
         return Err(format!("New binary failed self-test: {stderr}"));
     }
 
@@ -788,7 +1107,9 @@ fn download_verify_and_stage(
 
         // Update user icon if bundled
         let bundled_icon = tmp_dir.join("clearwave-linux-x86_64").join("icon512.png");
-        if bundled_icon.is_file() {
+        if std::fs::symlink_metadata(&bundled_icon)
+            .is_ok_and(|m| m.file_type().is_file())
+        {
             if let Ok(home) = std::env::var("HOME") {
                 let icon_dst = PathBuf::from(home)
                     .join(".local/share/icons/hicolor/512x512/apps/clearwave.png");
@@ -797,13 +1118,19 @@ fn download_verify_and_stage(
                 }
             }
         }
-        let _ = std::fs::remove_dir_all(&tmp_dir);
+        drop(tmp_guard);
 
-        // Relaunch after the current instance releases its SingleInstance lock
+        // Relaunch after the current process exits and releases its SingleInstance lock
+        let pid = std::process::id();
         let flags = relaunch_flags();
         let mut sh = Command::new("sh");
-        sh.args(["-c", "sleep 0.7; exec \"$@\"", "_"])
-            .arg(&target_exe);
+        sh.args([
+            "-c",
+            "pid=\"$1\"; shift; i=0; while [ \"$i\" -lt 100 ] && kill -0 \"$pid\" 2>/dev/null; do sleep 0.1; i=$((i+1)); done; exec \"$@\"",
+            "_",
+            &pid.to_string(),
+        ])
+        .arg(&target_exe);
         for flag in &flags {
             sh.arg(flag);
         }
@@ -841,10 +1168,11 @@ fn download_verify_and_stage(
                 .join(",");
             format!(" -ArgumentList @({quoted})")
         };
-        let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
+        let esc = |p: &Path| escape_ps_single_quoted(&p.to_string_lossy());
         let ps_script = format!(
             "$ErrorActionPreference = 'Stop'; \
              Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
+             if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 2 }}; \
              Start-Sleep -Milliseconds 350; \
              try {{ \
                  Remove-Item -LiteralPath '{old}' -Force -ErrorAction SilentlyContinue; \
@@ -877,12 +1205,13 @@ fn download_verify_and_stage(
         helper
             .spawn()
             .map_err(|e| format!("Failed to spawn update installer: {e}"))?;
+        tmp_guard.disarm();
         Ok(())
     }
 
     #[cfg(not(any(windows, target_os = "linux")))]
     {
-        let _ = (target_exe, new_binary, tmp_dir);
+        let _ = (target_exe, new_binary);
         Err("Self-update is only supported on Windows and Linux".to_string())
     }
 }
@@ -897,15 +1226,34 @@ mod tests {
         assert_eq!(parse_semver("v1.1.0"), Some((1, 1, 0)));
         assert_eq!(parse_semver("V2.10.3-beta.1"), Some((2, 10, 3)));
         assert_eq!(parse_semver("1.2"), Some((1, 2, 0)));
+        assert_eq!(parse_semver("1.2.3.4"), None);
+        assert_eq!(parse_semver("vv1.2.0"), None);
         assert_eq!(parse_semver("invalid"), None);
 
         assert!(is_newer_version("1.0.0", "v1.1.0"));
         assert!(is_newer_version("1.1.0", "v1.1.1"));
         assert!(is_newer_version("1.2.0", "v1.10.0"));
         assert!(is_newer_version("1.2.0-rc1", "v1.2.0"));
+        assert!(is_newer_version("1.2.0-rc.1", "v1.2.0-rc.2"));
         assert!(!is_newer_version("1.2.0", "v1.2.0-rc1"));
         assert!(!is_newer_version("1.1.0", "v1.1.0"));
         assert!(!is_newer_version("1.2.0", "v1.1.9"));
+
+        assert!(validate_https_url(
+            "https://github.com/br3ldDEV/ClearWave/releases",
+            &["github.com"]
+        )
+        .is_ok());
+        assert!(validate_https_url(
+            "http://github.com/br3ldDEV/ClearWave/releases",
+            &["github.com"]
+        )
+        .is_err());
+        assert!(validate_https_url(
+            "https://evil.example/clearwave.exe",
+            &["github.com"]
+        )
+        .is_err());
 
         assert_eq!(
             extract_tag_from_release_url(

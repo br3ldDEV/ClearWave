@@ -213,6 +213,7 @@ fn install_panic_hook() {
             "CRASH",
             format!("Panic at {loc}: {payload} (saved to {})", crash_path.display()),
         );
+        flush();
         prev(info);
     }));
 }
@@ -288,14 +289,35 @@ pub fn clear_memory() {
     }
 }
 
+fn replace_case_insensitive_ascii(input: &str, needle: &str, replacement: &str) -> String {
+    if needle.is_empty() {
+        return input.to_string();
+    }
+    let needle_lower = needle.to_ascii_lowercase();
+    let haystack_lower = input.to_ascii_lowercase();
+    if haystack_lower.len() != input.len() {
+        return input.replace(needle, replacement);
+    }
+    let mut out = String::with_capacity(input.len());
+    let mut start = 0;
+    while let Some(rel) = haystack_lower[start..].find(&needle_lower) {
+        let idx = start + rel;
+        out.push_str(&input[start..idx]);
+        out.push_str(replacement);
+        start = idx + needle_lower.len();
+    }
+    out.push_str(&input[start..]);
+    out
+}
+
 /// Replaces the OS username and home/profile path so users can safely share reports on GitHub.
 pub fn sanitize_privacy(input: &str) -> String {
     let mut out = input.to_string();
     if let Ok(profile) = std::env::var("USERPROFILE") {
         if !profile.is_empty() {
-            out = out.replace(&profile, r"C:\Users\<USER>");
+            out = replace_case_insensitive_ascii(&out, &profile, r"C:\Users\<USER>");
             let fwd = profile.replace('\\', "/");
-            out = out.replace(&fwd, "C:/Users/<USER>");
+            out = replace_case_insensitive_ascii(&out, &fwd, "C:/Users/<USER>");
         }
     }
     if let Ok(home) = std::env::var("HOME") {
@@ -306,8 +328,16 @@ pub fn sanitize_privacy(input: &str) -> String {
     for env_key in ["USERNAME", "USER"] {
         if let Ok(user) = std::env::var(env_key) {
             if user.len() >= 2 {
-                out = out.replace(&format!("\\{user}\\"), r"\<USER>\");
-                out = out.replace(&format!("/{user}/"), "/<USER>/");
+                #[cfg(windows)]
+                {
+                    out = replace_case_insensitive_ascii(&out, &format!("\\{user}\\"), r"\<USER>\");
+                    out = replace_case_insensitive_ascii(&out, &format!("/{user}/"), "/<USER>/");
+                }
+                #[cfg(not(windows))]
+                {
+                    out = out.replace(&format!("\\{user}\\"), r"\<USER>\");
+                    out = out.replace(&format!("/{user}/"), "/<USER>/");
+                }
             }
         }
     }

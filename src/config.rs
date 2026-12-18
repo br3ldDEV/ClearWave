@@ -577,45 +577,41 @@ impl AppConfig {
     }
 
     pub fn apply_preset_settings(&mut self, s: &PresetSettings) {
+fn clamp_finite(v: f32, min: f32, max: f32, fallback: f32) -> f32 {
+    if v.is_finite() {
+        v.clamp(min, max)
+    } else {
+        fallback
+    }
+}
+
         self.denoise = s.denoise;
         self.denoiser = s.denoiser;
-        self.denoise_mix = s.denoise_mix.clamp(0.0, 1.0);
+        self.denoise_mix = clamp_finite(s.denoise_mix, 0.0, 1.0, 1.0);
         self.hpf_enabled = s.hpf_enabled;
-        self.hpf_cutoff = s.hpf_cutoff.clamp(60.0, 150.0);
+        self.hpf_cutoff = clamp_finite(s.hpf_cutoff, 60.0, 150.0, 80.0);
         self.compressor_enabled = s.compressor_enabled;
         self.eq_enabled = s.eq_enabled;
         self.eq_preset = s.eq_preset;
-        self.eq_low_db = s.eq_low_db.clamp(-12.0, 12.0);
-        self.eq_mid_db = s.eq_mid_db.clamp(-12.0, 12.0);
-        self.eq_high_db = s.eq_high_db.clamp(-12.0, 12.0);
+        self.eq_low_db = clamp_finite(s.eq_low_db, -12.0, 12.0, 0.0);
+        self.eq_mid_db = clamp_finite(s.eq_mid_db, -12.0, 12.0, 0.0);
+        self.eq_high_db = clamp_finite(s.eq_high_db, -12.0, 12.0, 0.0);
         self.deesser_enabled = s.deesser_enabled;
-        self.deesser_amount = s.deesser_amount.clamp(0.0, 1.0);
-        self.dereverb = s.dereverb.clamp(0.0, 1.0);
+        self.deesser_amount = clamp_finite(s.deesser_amount, 0.0, 1.0, 0.4);
+        self.dereverb = clamp_finite(s.dereverb, 0.0, 1.0, 0.0);
         self.aec_enabled = s.aec_enabled;
-        self.aec_strength = s.aec_strength.clamp(0.0, 1.0);
+        self.aec_strength = clamp_finite(s.aec_strength, 0.0, 1.0, 0.7);
         self.voice_changer_enabled = s.voice_changer_enabled;
         self.voice_changer_preset = s.voice_changer_preset;
-        self.voice_changer_pitch = if s.voice_changer_pitch.is_finite() {
-            s.voice_changer_pitch.clamp(-12.0, 12.0)
-        } else {
-            0.0
-        };
-        self.voice_changer_formant = if s.voice_changer_formant.is_finite() {
-            s.voice_changer_formant.clamp(-1.0, 1.0)
-        } else {
-            0.0
-        };
-        self.voice_changer_mix = if s.voice_changer_mix.is_finite() {
-            s.voice_changer_mix.clamp(0.0, 1.0)
-        } else {
-            1.0
-        };
+        self.voice_changer_pitch = clamp_finite(s.voice_changer_pitch, -12.0, 12.0, 0.0);
+        self.voice_changer_formant = clamp_finite(s.voice_changer_formant, -1.0, 1.0, 0.0);
+        self.voice_changer_mix = clamp_finite(s.voice_changer_mix, 0.0, 1.0, 1.0);
         self.auto_gate = s.auto_gate;
-        self.threshold_db = s.threshold_db.clamp(-90.0, 0.0);
+        self.threshold_db = clamp_finite(s.threshold_db, -90.0, 0.0, -45.0);
         self.hold_ms = s.hold_ms.clamp(50, 1000);
         self.release_ms = s.release_ms.clamp(40, 600);
         self.ultra_low_latency = s.ultra_low_latency;
-        self.mic_gain = s.mic_gain.clamp(0.0, 2.0);
+        self.mic_gain = clamp_finite(s.mic_gain, 0.0, 2.0, 1.0);
         self.input_channel_mode = s.input_channel_mode;
         self.phase_invert = s.phase_invert;
         self.talk_mode = s.talk_mode;
@@ -726,33 +722,72 @@ impl AppConfig {
     pub fn load() -> Self {
         let path = Self::config_path();
         if let Ok(text) = std::fs::read_to_string(&path) {
-            let has_wizard_key = text.contains("\"wizard_completed\"");
-            if let Ok(mut cfg) = serde_json::from_str::<AppConfig>(&text) {
-                // Existing v1.0-v1.2 users already configured ClearWave; don't force the wizard on upgrade
-                if !has_wizard_key && !cfg.mic.is_empty() {
-                    cfg.wizard_completed = true;
+            let parsed_val = serde_json::from_str::<serde_json::Value>(&text);
+            match parsed_val {
+                Ok(val) => {
+                    let has_wizard_key = val
+                        .as_object()
+                        .is_some_and(|obj| obj.contains_key("wizard_completed"));
+                    if let Ok(mut cfg) = serde_json::from_value::<AppConfig>(val) {
+                        // Existing v1.0-v1.2 users already configured ClearWave; don't force the wizard on upgrade
+                        if !has_wizard_key && !cfg.mic.is_empty() {
+                            cfg.wizard_completed = true;
+                        }
+                        return cfg;
+                    }
                 }
-                return cfg;
+                Err(err) => {
+                    let backup = path.with_extension("json.bak");
+                    let _ = std::fs::copy(&path, &backup);
+                    crate::logger::error(
+                        "CFG",
+                        format!(
+                            "Failed to parse {} ({err}); backed up to {} and using defaults",
+                            path.display(),
+                            backup.display()
+                        ),
+                    );
+                }
             }
         }
         Self::default()
     }
 
     pub fn save(&self) {
+        use std::io::Write;
         let path = Self::config_path();
         if let Some(parent) = path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        if let Ok(text) = serde_json::to_string_pretty(self) {
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, &text).is_ok() {
-                if std::fs::rename(&tmp, &path).is_err() {
-                    let _ = std::fs::write(&path, &text);
-                    let _ = std::fs::remove_file(&tmp);
-                }
-            } else {
-                let _ = std::fs::write(&path, text);
+        let Ok(text) = serde_json::to_string_pretty(self) else {
+            return;
+        };
+        let tmp = path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let write_ok = std::fs::File::create(&tmp).and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()
+        });
+        if let Err(err) = write_ok {
+            let _ = std::fs::remove_file(&tmp);
+            crate::logger::warn("CFG", format!("Failed to write config temp file: {err}"));
+            return;
+        }
+        let mut renamed = false;
+        for attempt in 0..3 {
+            if std::fs::rename(&tmp, &path).is_ok() {
+                renamed = true;
+                break;
             }
+            if attempt < 2 {
+                std::thread::sleep(std::time::Duration::from_millis(15));
+            }
+        }
+        if !renamed {
+            let _ = std::fs::remove_file(&tmp);
+            crate::logger::warn(
+                "CFG",
+                format!("Failed to atomically replace {}", path.display()),
+            );
         }
     }
 }
