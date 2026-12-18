@@ -55,7 +55,7 @@ if ($PSScriptRoot) {
 }
 
 $Installed = $false
-$InstalledVersion = "1.4.0"
+$InstalledVersion = "1.4.1"
 
 # 1. Use local release binary if running from source tree
 if (-not $FromSource -and $LocalExe) {

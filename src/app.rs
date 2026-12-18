@@ -1261,7 +1261,7 @@ impl ClearWaveApp {
                             (format!("Auto: {}", truncate(preset_name, 10)), pal.accent)
                         } else if wide_status {
                             (
-                                format!("{} • ~{:.0} ms", active_engine.short_name(), latency_ms),
+                                format!("{} · {:.0}ms", active_engine.short_name(), latency_ms),
                                 if self.cfg.denoise { pal.green } else { pal.gold },
                             )
                         } else {
@@ -5021,10 +5021,10 @@ fn draw_mini_mascot(
         MascotMood::Idle
     };
 
-    let bob = phase.sin() * if voice && !muted { 1.0 } else { 0.45 };
-    let px = 1.25_f32;
-    let origin_x = rect.center().x - 8.0 * px;
-    let origin_y = rect.center().y - 8.0 * px + bob;
+    let bob = (phase.sin() * if voice && !muted { 1.0 } else { 0.45 }).round();
+    let px = 1.0_f32;
+    let origin_x = (rect.center().x - 8.0 * px).round();
+    let origin_y = (rect.center().y - 8.0 * px + bob).round();
 
     let grid = grid_for_mood(mood);
     for (gy, row) in grid.iter().enumerate() {
@@ -5033,7 +5033,7 @@ fn draw_mini_mascot(
                 let x0 = origin_x + gx as f32 * px;
                 let y0 = origin_y + gy as f32 * px;
                 p.rect_filled(
-                    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(px + 0.15, px + 0.15)),
+                    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(px, px)),
                     CornerRadius::ZERO,
                     Color32::from_rgba_unmultiplied(r, g, b, a),
                 );
@@ -5083,9 +5083,12 @@ fn draw_titlebar_status_pill(
     pal: &Palette,
 ) -> egui::Response {
     let font = egui::FontId::proportional(10.0);
-    let max_chars = ((max_w - 18.0) / 5.6).floor().max(4.0) as usize;
-    let disp = truncate(text, max_chars);
-    let galley = ui.fonts(|f| f.layout_no_wrap(disp, font, col));
+    let mut galley = ui.fonts(|f| f.layout_no_wrap(text.to_string(), font.clone(), col));
+    if galley.size().x + 17.0 > max_w {
+        let max_chars = ((max_w - 18.0) / 5.4).floor().max(4.0) as usize;
+        let disp = truncate(text, max_chars);
+        galley = ui.fonts(|f| f.layout_no_wrap(disp, font, col));
+    }
     let w = (galley.size().x + 17.0).min(max_w).max(26.0);
     let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click_and_drag());
     let p = ui.painter();
@@ -5135,18 +5138,41 @@ fn tb_icon_refresh(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
     let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, false, false);
     let p = ui.painter();
     let c = rect.center();
-    let r = 4.6_f32;
-    let stroke = Stroke::new(1.4_f32, fg);
-    let mut pts = Vec::with_capacity(14);
-    for i in 0..=12 {
-        let ang = -0.35 + (i as f32 / 12.0) * 4.85;
+    let r = 4.9_f32;
+    let stroke = Stroke::new(1.5_f32, fg);
+    // Clean 270-degree clockwise circular arrow ending at top-right (-45 deg)
+    let start_ang = std::f32::consts::FRAC_PI_4; // +45 deg (bottom-right)
+    let sweep = 1.5 * std::f32::consts::PI; // 270 deg clockwise -> ends at -45 deg (top-right)
+    let segs = 18usize;
+    let mut pts = Vec::with_capacity(segs + 1);
+    for i in 0..=segs {
+        let ang = start_ang + (i as f32 / segs as f32) * sweep;
         pts.push(Pos2::new(c.x + r * ang.cos(), c.y + r * ang.sin()));
     }
     p.add(egui::Shape::line(pts, stroke));
-    // Arrowhead near top-right of arc
-    let tip = Pos2::new(c.x + r * (-0.35_f32).cos(), c.y + r * (-0.35_f32).sin());
-    p.line_segment([tip, Pos2::new(tip.x - 3.2, tip.y - 0.6)], stroke);
-    p.line_segment([tip, Pos2::new(tip.x + 0.4, tip.y - 3.2)], stroke);
+
+    // Crisp filled clockwise triangle arrowhead at top-right (-45 deg)
+    let end_ang = start_ang + sweep;
+    let tip_base = Pos2::new(c.x + r * end_ang.cos(), c.y + r * end_ang.sin());
+    // Clockwise tangent at -45 deg points down-right (+0.707, +0.707)
+    let tx = -end_ang.sin();
+    let ty = end_ang.cos();
+    let rx = end_ang.cos();
+    let ry = end_ang.sin();
+    let tip = Pos2::new(tip_base.x + tx * 2.2, tip_base.y + ty * 2.2);
+    let wing_out = Pos2::new(
+        tip_base.x - tx * 1.4 + rx * 2.4,
+        tip_base.y - ty * 1.4 + ry * 2.4,
+    );
+    let wing_in = Pos2::new(
+        tip_base.x - tx * 1.4 - rx * 2.4,
+        tip_base.y - ty * 1.4 - ry * 2.4,
+    );
+    p.add(egui::Shape::convex_polygon(
+        vec![tip, wing_out, wing_in],
+        fg,
+        Stroke::NONE,
+    ));
     resp
 }
 
@@ -5179,13 +5205,28 @@ fn tb_icon_pin(ui: &mut egui::Ui, pal: &Palette, pinned: bool) -> egui::Response
     let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, pinned, false);
     let p = ui.painter();
     let c = rect.center();
+    // Classic 45-degree angled thumbtack/pushpin (head top-right, needle pointing bottom-left)
+    let rot = |x: f32, y: f32| -> Pos2 {
+        const S: f32 = std::f32::consts::FRAC_1_SQRT_2;
+        Pos2::new(c.x + (x - y) * S, c.y + (x + y) * S)
+    };
+    let body = vec![
+        rot(-2.0, -4.6),
+        rot(2.0, -4.6),
+        rot(3.8, 0.6),
+        rot(-3.8, 0.6),
+    ];
     let stroke = Stroke::new(1.4_f32, fg);
-    // Crisp pushpin icon: top cap, body, flange, needle
-    p.line_segment([Pos2::new(c.x - 3.2, c.y - 4.8), Pos2::new(c.x + 3.2, c.y - 4.8)], stroke);
-    p.line_segment([Pos2::new(c.x - 2.2, c.y - 4.8), Pos2::new(c.x - 2.2, c.y + 0.5)], stroke);
-    p.line_segment([Pos2::new(c.x + 2.2, c.y - 4.8), Pos2::new(c.x + 2.2, c.y + 0.5)], stroke);
-    p.line_segment([Pos2::new(c.x - 4.2, c.y + 0.5), Pos2::new(c.x + 4.2, c.y + 0.5)], stroke);
-    p.line_segment([Pos2::new(c.x, c.y + 0.5), Pos2::new(c.x, c.y + 5.5)], stroke);
+    // Top cap
+    p.line_segment([rot(-3.0, -4.8), rot(3.0, -4.8)], Stroke::new(1.6_f32, fg));
+    // Tapered pushpin body (strictly convex trapezoid)
+    if pinned {
+        p.add(egui::Shape::convex_polygon(body, fg, Stroke::NONE));
+    } else {
+        p.add(egui::Shape::closed_line(body, stroke));
+    }
+    // Sharp diagonal needle pointing bottom-left
+    p.line_segment([rot(0.0, 0.6), rot(0.0, 5.6)], Stroke::new(1.6_f32, fg));
     resp
 }
 
