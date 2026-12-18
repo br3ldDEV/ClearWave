@@ -199,6 +199,62 @@ impl TalkMode {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VoiceChangerPreset {
+    #[default]
+    Deep,
+    High,
+    Robot,
+    Radio,
+    Cave,
+    Anonymous,
+    Custom,
+}
+
+impl VoiceChangerPreset {
+    pub const BUILTIN: [VoiceChangerPreset; 6] = [
+        VoiceChangerPreset::Deep,
+        VoiceChangerPreset::High,
+        VoiceChangerPreset::Robot,
+        VoiceChangerPreset::Radio,
+        VoiceChangerPreset::Cave,
+        VoiceChangerPreset::Anonymous,
+    ];
+
+    /// Default `(pitch_semitones, formant_shift)` for each built-in voice preset.
+    pub fn params(self) -> (f32, f32) {
+        match self {
+            VoiceChangerPreset::Deep => (-4.5, -0.35),
+            VoiceChangerPreset::High => (5.0, 0.35),
+            VoiceChangerPreset::Robot => (0.0, 0.0),
+            VoiceChangerPreset::Radio => (0.0, 0.15),
+            VoiceChangerPreset::Cave => (-1.0, -0.10),
+            VoiceChangerPreset::Anonymous => (0.0, -0.55),
+            VoiceChangerPreset::Custom => (0.0, 0.0),
+        }
+    }
+
+    pub fn label(self, lang: Lang) -> &'static str {
+        match (self, lang) {
+            (VoiceChangerPreset::Deep, Lang::Ru) => "Бас / Демон",
+            (VoiceChangerPreset::Deep, Lang::En) => "Deep / Bass",
+            (VoiceChangerPreset::High, Lang::Ru) => "Высокий",
+            (VoiceChangerPreset::High, Lang::En) => "High / Helium",
+            (VoiceChangerPreset::Robot, Lang::Ru) => "Робот",
+            (VoiceChangerPreset::Robot, Lang::En) => "Robot",
+            (VoiceChangerPreset::Radio, Lang::Ru) => "Рация",
+            (VoiceChangerPreset::Radio, Lang::En) => "Radio",
+            (VoiceChangerPreset::Cave, Lang::Ru) => "Пещера",
+            (VoiceChangerPreset::Cave, Lang::En) => "Cave",
+            (VoiceChangerPreset::Anonymous, Lang::Ru) => "Аноним",
+            (VoiceChangerPreset::Anonymous, Lang::En) => "Anonymous",
+            (VoiceChangerPreset::Custom, Lang::Ru) => "Свой",
+            (VoiceChangerPreset::Custom, Lang::En) => "Custom",
+        }
+    }
+}
+
 /// Capturable DSP settings for custom presets and JSON export/import.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -219,6 +275,11 @@ pub struct PresetSettings {
     pub dereverb: f32,
     pub aec_enabled: bool,
     pub aec_strength: f32,
+    pub voice_changer_enabled: bool,
+    pub voice_changer_preset: VoiceChangerPreset,
+    pub voice_changer_pitch: f32,
+    pub voice_changer_formant: f32,
+    pub voice_changer_mix: f32,
     pub auto_gate: bool,
     pub threshold_db: f32,
     pub hold_ms: u32,
@@ -255,6 +316,11 @@ impl From<&AppConfig> for PresetSettings {
             dereverb: c.dereverb,
             aec_enabled: c.aec_enabled,
             aec_strength: c.aec_strength,
+            voice_changer_enabled: c.voice_changer_enabled,
+            voice_changer_preset: c.voice_changer_preset,
+            voice_changer_pitch: c.voice_changer_pitch,
+            voice_changer_formant: c.voice_changer_formant,
+            voice_changer_mix: c.voice_changer_mix,
             auto_gate: c.auto_gate,
             threshold_db: c.threshold_db,
             hold_ms: c.hold_ms,
@@ -336,6 +402,12 @@ pub struct AppConfig {
     pub dereverb: f32,
     pub aec_enabled: bool,
     pub aec_strength: f32,
+    // v1.4.0 Voice Changer
+    pub voice_changer_enabled: bool,
+    pub voice_changer_preset: VoiceChangerPreset,
+    pub voice_changer_pitch: f32,
+    pub voice_changer_formant: f32,
+    pub voice_changer_mix: f32,
     pub input_channel_mode: InputChannelMode,
     pub phase_invert: bool,
     // Gate & Latency
@@ -356,6 +428,7 @@ pub struct AppConfig {
     pub talk_mode: TalkMode,
     pub hotkey_mute: String,
     pub hotkey_denoise: String,
+    pub hotkey_voice_changer: String,
     pub hotkey_ptt: String,
     pub ptt_release_delay_ms: u32,
     // Presets & Auto-Profiles
@@ -393,6 +466,11 @@ impl Default for AppConfig {
             dereverb: 0.0,
             aec_enabled: false,
             aec_strength: 0.70,
+            voice_changer_enabled: false,
+            voice_changer_preset: VoiceChangerPreset::Deep,
+            voice_changer_pitch: -4.5,
+            voice_changer_formant: -0.35,
+            voice_changer_mix: 1.0,
             input_channel_mode: InputChannelMode::Auto,
             phase_invert: false,
             auto_gate: true,
@@ -410,6 +488,7 @@ impl Default for AppConfig {
             talk_mode: TalkMode::VoiceActivity,
             hotkey_mute: "Ctrl+Shift+M".to_string(),
             hotkey_denoise: "Ctrl+Shift+N".to_string(),
+            hotkey_voice_changer: "Ctrl+Shift+V".to_string(),
             hotkey_ptt: "F9".to_string(),
             ptt_release_delay_ms: 200,
             custom_presets: Vec::new(),
@@ -488,6 +567,15 @@ impl AppConfig {
         }
     }
 
+    pub fn apply_voice_changer_preset(&mut self, preset: VoiceChangerPreset) {
+        self.voice_changer_preset = preset;
+        if preset != VoiceChangerPreset::Custom {
+            let (pitch, formant) = preset.params();
+            self.voice_changer_pitch = pitch;
+            self.voice_changer_formant = formant;
+        }
+    }
+
     pub fn apply_preset_settings(&mut self, s: &PresetSettings) {
         self.denoise = s.denoise;
         self.denoiser = s.denoiser;
@@ -505,6 +593,23 @@ impl AppConfig {
         self.dereverb = s.dereverb.clamp(0.0, 1.0);
         self.aec_enabled = s.aec_enabled;
         self.aec_strength = s.aec_strength.clamp(0.0, 1.0);
+        self.voice_changer_enabled = s.voice_changer_enabled;
+        self.voice_changer_preset = s.voice_changer_preset;
+        self.voice_changer_pitch = if s.voice_changer_pitch.is_finite() {
+            s.voice_changer_pitch.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        self.voice_changer_formant = if s.voice_changer_formant.is_finite() {
+            s.voice_changer_formant.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+        self.voice_changer_mix = if s.voice_changer_mix.is_finite() {
+            s.voice_changer_mix.clamp(0.0, 1.0)
+        } else {
+            1.0
+        };
         self.auto_gate = s.auto_gate;
         self.threshold_db = s.threshold_db.clamp(-90.0, 0.0);
         self.hold_ms = s.hold_ms.clamp(50, 1000);
@@ -639,7 +744,15 @@ impl AppConfig {
             let _ = std::fs::create_dir_all(parent);
         }
         if let Ok(text) = serde_json::to_string_pretty(self) {
-            let _ = std::fs::write(path, text);
+            let tmp = path.with_extension("json.tmp");
+            if std::fs::write(&tmp, &text).is_ok() {
+                if std::fs::rename(&tmp, &path).is_err() {
+                    let _ = std::fs::write(&path, &text);
+                    let _ = std::fs::remove_file(&tmp);
+                }
+            } else {
+                let _ = std::fs::write(&path, text);
+            }
         }
     }
 }

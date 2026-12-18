@@ -1,11 +1,12 @@
 use crate::audio::{
     audio_server_label, cleanup_platform_audio, default_input_name, default_output_name,
     detect_routing_feedback, ensure_virtual_device, find_virtual_cable, has_virtual_cable,
-    is_virtual_device_name, list_input_devices, list_output_devices, AudioEngine, FeedbackRisk,
+    is_loopback_input_name, is_virtual_device_name, list_input_devices, list_output_devices,
+    AudioEngine, FeedbackRisk,
 };
 use crate::config::{
     AppConfig, AppProfileRule, DenoiserKind, EqPreset, InputChannelMode, Lang, Preset,
-    PresetSettings, TalkMode,
+    PresetSettings, TalkMode, VoiceChangerPreset,
 };
 use crate::dsp::{DB_MAX, DB_MIN};
 use crate::hotkeys::{HotkeyAction, HotkeyController};
@@ -47,6 +48,7 @@ enum UpdateUiState {
 enum HotkeyCaptureTarget {
     Mute,
     Denoise,
+    VoiceChanger,
     Ptt,
 }
 
@@ -109,6 +111,31 @@ fn select_monitor(outputs: &[String], preferred: &str, default: Option<String>) 
         .unwrap_or_default()
 }
 
+fn match_auto_profile_rule(
+    rules: &[AppProfileRule],
+    procs: &[String],
+) -> Option<(String, String, bool)> {
+    rules.iter().find_map(|rule| {
+        if !rule.enabled || rule.process_name.trim().is_empty() {
+            return None;
+        }
+        let lower = rule.process_name.trim().to_lowercase();
+        let needle = lower.strip_suffix(".exe").unwrap_or(&lower).trim();
+        if needle.is_empty() {
+            return None;
+        }
+        if procs.iter().any(|p| p == needle || p.contains(needle)) {
+            Some((
+                rule.process_name.clone(),
+                rule.preset_name.clone(),
+                rule.custom_preset,
+            ))
+        } else {
+            None
+        }
+    })
+}
+
 pub struct ClearWaveApp {
     cfg: AppConfig,
     applied_ui: UiCustomization,
@@ -119,10 +146,14 @@ pub struct ClearWaveApp {
     preferred_monitor: String,
     has_vbcable: bool,
     voice_fx_open: bool,
+    voice_changer_open: bool,
     advanced_open: bool,
     customize_open: bool,
     preset_mgr_open: bool,
     autostart: bool,
+    always_on_top: bool,
+    use_custom_titlebar: bool,
+    last_dwm_key: Option<(bool, Option<[u8; 3]>)>,
 
     // Custom presets & JSON import/export UI state
     new_preset_name: String,
@@ -205,10 +236,14 @@ impl ClearWaveApp {
             ),
         );
 
+        let mut preferred_mic = cfg.mic.clone();
         if cfg.mic.is_empty() || !inputs.contains(&cfg.mic) {
             cfg.mic = default_input_name()
                 .or_else(|| inputs.first().cloned())
                 .unwrap_or_default();
+        }
+        if preferred_mic.is_empty() {
+            preferred_mic = cfg.mic.clone();
         }
         let mut preferred_monitor = cfg.monitor.clone();
         cfg.monitor = select_monitor(&outputs, &preferred_monitor, default_output_name());
@@ -232,6 +267,7 @@ impl ClearWaveApp {
         // Setup cross-platform system tray, single-instance wakeup IPC & global hotkeys
         let t = text(cfg.lang);
         let window_wake = platform::WindowWake::new(cc);
+        engine.set_window_wake(window_wake.clone());
         let (tray_tx, tray_rx) = mpsc::channel::<TrayCommand>();
         let ipc_tx = tray_tx.clone();
         let ipc_wake = window_wake.clone();
@@ -276,6 +312,7 @@ impl ClearWaveApp {
             cfg.hotkeys_enabled,
             &cfg.hotkey_mute,
             &cfg.hotkey_denoise,
+            &cfg.hotkey_voice_changer,
             &cfg.hotkey_ptt,
             cfg.talk_mode,
             Arc::clone(&engine.live.ptt_held),
@@ -349,7 +386,7 @@ impl ClearWaveApp {
             }
         }
 
-        let preferred_mic = cfg.mic.clone();
+        let use_custom_titlebar = cfg.ui.custom_titlebar && !platform::is_wayland();
         let wizard_open = !cfg.wizard_completed && !start_in_tray;
         let autostart = platform::autostart_get();
         Self {
@@ -362,10 +399,14 @@ impl ClearWaveApp {
             preferred_monitor,
             has_vbcable,
             voice_fx_open: false,
+            voice_changer_open: false,
             advanced_open: false,
             customize_open: false,
             preset_mgr_open: false,
             autostart,
+            always_on_top: false,
+            use_custom_titlebar,
+            last_dwm_key: None,
             new_preset_name: String::new(),
             import_json_buf: String::new(),
             preset_status: None,
@@ -444,16 +485,22 @@ impl ClearWaveApp {
 
     fn save_config(&self) {
         let mut saved = self.cfg.persistent_settings(self.pre_auto_settings.as_ref());
+        if !self.preferred_mic.is_empty() {
+            saved.mic.clone_from(&self.preferred_mic);
+        }
         if !self.preferred_monitor.is_empty() {
             saved.monitor.clone_from(&self.preferred_monitor);
         }
         saved.save();
     }
 
-    fn apply_named_preset_live(&mut self, name: &str, custom: bool) {
+    fn apply_named_preset_live(&mut self, name: &str, custom: bool) -> bool {
         let before = PresetSettings::from(&self.cfg);
         if self.cfg.apply_named_preset(name, custom) {
             self.sync_preset(&before);
+            true
+        } else {
+            false
         }
     }
 
@@ -512,11 +559,28 @@ impl ClearWaveApp {
         self.update_tray_icon();
     }
 
+    fn toggle_voice_changer(&mut self) {
+        self.cfg.voice_changer_enabled = !self.cfg.voice_changer_enabled;
+        logger::info(
+            "USER",
+            if self.cfg.voice_changer_enabled {
+                format!(
+                    "Voice Changer enabled ({})",
+                    self.cfg.voice_changer_preset.label(self.cfg.lang)
+                )
+            } else {
+                "Voice Changer disabled".to_string()
+            },
+        );
+        self.sync_params();
+    }
+
     fn sync_hotkeys(&mut self) {
         self.hotkeys.rebind(
             self.cfg.hotkeys_enabled,
             &self.cfg.hotkey_mute,
             &self.cfg.hotkey_denoise,
+            &self.cfg.hotkey_voice_changer,
             &self.cfg.hotkey_ptt,
             self.cfg.talk_mode,
         );
@@ -627,6 +691,7 @@ impl ClearWaveApp {
             match act {
                 HotkeyAction::ToggleMute => self.toggle_mute(),
                 HotkeyAction::ToggleDenoise => self.toggle_denoise(),
+                HotkeyAction::ToggleVoiceChanger => self.toggle_voice_changer(),
             }
         }
         while let Ok(ev) = self.bg_rx.try_recv() {
@@ -645,8 +710,9 @@ impl ClearWaveApp {
                             let pref_returned = !self.preferred_mic.is_empty()
                                 && self.cfg.mic != self.preferred_mic
                                 && cur_in.contains(&self.preferred_mic);
-                            let active_missing = !self.cfg.mic.is_empty()
-                                && !cur_in.contains(&self.cfg.mic)
+                            let active_missing = (!self.cfg.mic.is_empty()
+                                && !cur_in.contains(&self.cfg.mic))
+                                || (self.cfg.mic.is_empty() && !cur_in.is_empty())
                                 || (self.cfg.output != "__none__"
                                     && !self.cfg.output.is_empty()
                                     && !cur_out.contains(&self.cfg.output));
@@ -675,38 +741,26 @@ impl ClearWaveApp {
                 }
                 BgEvent::ProcessesSnapshot(procs) => {
                     if self.cfg.auto_profiles_enabled {
-                        let matched = self.cfg.app_profile_rules.iter().find_map(|rule| {
-                            if !rule.enabled || rule.process_name.trim().is_empty() {
-                                return None;
-                            }
-                            let needle = rule
-                                .process_name
-                                .trim()
-                                .to_lowercase()
-                                .trim_end_matches(".exe")
-                                .to_string();
-                            if procs.iter().any(|p| p == &needle || p.contains(&needle)) {
-                                Some((rule.process_name.clone(), rule.preset_name.clone(), rule.custom_preset))
-                            } else {
-                                None
-                            }
-                        });
+                        let matched =
+                            match_auto_profile_rule(&self.cfg.app_profile_rules, &procs);
                         if matched != self.active_auto_profile {
                             match matched {
                                 Some((proc_name, preset_name, custom)) => {
-                                    if self.pre_auto_settings.is_none() {
-                                        self.pre_auto_settings =
-                                            Some(PresetSettings::from(&self.cfg));
+                                    let had_pre = self.pre_auto_settings.is_some();
+                                    let snapshot = PresetSettings::from(&self.cfg);
+                                    if self.apply_named_preset_live(&preset_name, custom) {
+                                        if !had_pre {
+                                            self.pre_auto_settings = Some(snapshot);
+                                        }
+                                        logger::info(
+                                            "APP",
+                                            format!(
+                                                "Auto-Profile matched '{proc_name}' -> preset '{preset_name}'"
+                                            ),
+                                        );
+                                        self.active_auto_profile =
+                                            Some((proc_name, preset_name, custom));
                                     }
-                                    logger::info(
-                                        "APP",
-                                        format!(
-                                            "Auto-Profile matched '{proc_name}' -> preset '{preset_name}'"
-                                        ),
-                                    );
-                                    self.active_auto_profile =
-                                        Some((proc_name, preset_name.clone(), custom));
-                                    self.apply_named_preset_live(&preset_name, custom);
                                 }
                                 None => {
                                     logger::info(
@@ -789,10 +843,32 @@ impl ClearWaveApp {
 
     fn apply_ui_if_changed(&mut self, ctx: &egui::Context) {
         if self.cfg.ui != self.applied_ui {
+            let next_custom_tb = self.cfg.ui.custom_titlebar && !platform::is_wayland();
+            if next_custom_tb != self.use_custom_titlebar {
+                self.use_custom_titlebar = next_custom_tb;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Decorations(!next_custom_tb));
+            }
             self.cfg.ui.apply_to_ctx(ctx);
             self.applied_ui = self.cfg.ui.clone();
             self.save_config();
             ctx.request_repaint();
+        }
+    }
+
+    fn sync_dwm_style(&mut self, pal: &Palette, eff_muted: bool, feedback_detected: bool) {
+        let rounded = self.cfg.ui.corners != CornerStyle::Sharp;
+        let border_col = if eff_muted || feedback_detected {
+            pal.red
+        } else if self.cfg.voice_changer_enabled {
+            pal.accent
+        } else {
+            pal.border
+        };
+        let border_rgb = Some([border_col.r(), border_col.g(), border_col.b()]);
+        let key = (rounded, border_rgb);
+        if self.last_dwm_key != Some(key) {
+            self.last_dwm_key = Some(key);
+            self.window_wake.set_dwm_style(rounded, border_rgb);
         }
     }
 }
@@ -853,6 +929,9 @@ impl eframe::App for ClearWaveApp {
             self.playing_processed = None;
         }
 
+        // Keep system tray icon in sync even while hidden (e.g. Feedback Auto-Mute)
+        self.update_tray_icon();
+
         // Sleep quietly when hidden (on Windows, avoid request_repaint_after while hidden
         // so eframe never enters a 100% CPU ControlFlow::Poll spin).
         if self.hidden_to_tray {
@@ -890,30 +969,58 @@ impl eframe::App for ClearWaveApp {
         };
         let gate_open = self.engine.live.gate_open.load(Ordering::Relaxed);
         let muted = self.engine.live.muted.load(Ordering::Relaxed);
+        let eff_muted = self.engine.live.effective_muted.load(Ordering::Relaxed);
+        let visual_muted = muted || eff_muted;
+        let feedback_detected = self.engine.live.feedback_detected.load(Ordering::Relaxed);
         let latency_ms = self.engine.live.latency_ms();
         let active_engine = *self.engine.live.active_engine.lock().unwrap();
         let waveform = *self.engine.live.waveform.lock().unwrap();
         let err_msg = self.engine.live.error.lock().unwrap().clone();
 
-        // Update meter physics (NaN-safe)
+        // Update meter physics & mascot animation (NaN-safe, frame-rate independent)
+        let dt = ctx.input(|i| i.stable_dt).clamp(0.001, 0.1);
+        let step = dt * 45.0;
         let target = ((level_db - DB_MIN) / (DB_MAX - DB_MIN)).clamp(0.0, 1.0);
-        let alpha = if target > self.smooth_level { 0.45 } else { 0.18 };
+        let base_alpha: f32 = if target > self.smooth_level { 0.45 } else { 0.18 };
+        let alpha = 1.0 - (1.0 - base_alpha).powf(step);
         if !self.smooth_level.is_finite() {
             self.smooth_level = 0.0;
         }
-        self.smooth_level = (self.smooth_level + (target - self.smooth_level) * alpha).clamp(0.0, 1.0);
+        self.smooth_level =
+            (self.smooth_level + (target - self.smooth_level) * alpha).clamp(0.0, 1.0);
         if !self.peak_level.is_finite() || self.smooth_level >= self.peak_level {
             self.peak_level = self.smooth_level;
             self.peak_vel = 0.0;
         } else {
-            self.peak_vel += 0.0014;
-            self.peak_level = (self.peak_level - self.peak_vel).max(self.smooth_level);
+            self.peak_vel += 0.0014 * step;
+            self.peak_level = (self.peak_level - self.peak_vel * step).max(self.smooth_level);
         }
-        self.anim_phase += if gate_open && !muted { 0.14 } else { 0.05 };
+        self.anim_phase += (if gate_open && !visual_muted { 0.14 } else { 0.05 }) * step;
         if self.anim_phase > 10_000.0 {
             self.anim_phase = 0.0;
         }
-        self.update_tray_icon();
+
+        // Sync Windows 11 DWM rounded corners & live status border color
+        self.sync_dwm_style(&pal, visual_muted, feedback_detected);
+
+        // Custom frameless Discord-style titlebar + invisible resize handles
+        if self.use_custom_titlebar {
+            self.render_custom_titlebar(
+                ctx,
+                &pal,
+                t,
+                gate_open,
+                muted,
+                eff_muted,
+                latency_ms,
+                active_engine,
+                feedback_detected,
+            );
+            let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+            if !is_maximized {
+                render_resize_handles(ctx);
+            }
+        }
 
         let margin_x = if compact { 12 } else { 16 };
         let margin_y = if compact { 10 } else { 14 };
@@ -956,6 +1063,7 @@ impl eframe::App for ClearWaveApp {
                                         level_db,
                                         gate_open,
                                         muted,
+                                        eff_muted,
                                         latency_ms,
                                         active_engine,
                                         &waveform,
@@ -967,45 +1075,56 @@ impl eframe::App for ClearWaveApp {
                     });
             });
 
-        // Handle interactive hotkey capture if active
+        // Handle interactive hotkey capture if active (safe against modals & text inputs)
+        if !self.advanced_open || self.logs_open || self.wizard_open {
+            self.capturing_hotkey = None;
+        }
         if let Some(target) = self.capturing_hotkey {
-            if let Some(captured) = capture_egui_hotkey(ctx) {
-                match captured {
-                    CapturedHotkey::Cancel => {
-                        self.capturing_hotkey = None;
-                    }
-                    CapturedHotkey::Bound(spec) => {
-                        match target {
-                            HotkeyCaptureTarget::Mute => self.cfg.hotkey_mute = spec,
-                            HotkeyCaptureTarget::Denoise => self.cfg.hotkey_denoise = spec,
-                            HotkeyCaptureTarget::Ptt => self.cfg.hotkey_ptt = spec,
+            if !ctx.wants_keyboard_input() {
+                if let Some(captured) = capture_egui_hotkey(ctx) {
+                    match captured {
+                        CapturedHotkey::Cancel => {
+                            self.capturing_hotkey = None;
                         }
-                        self.capturing_hotkey = None;
-                        self.sync_hotkeys();
-                        self.save_config();
+                        CapturedHotkey::Bound(spec) => {
+                            match target {
+                                HotkeyCaptureTarget::Mute => self.cfg.hotkey_mute = spec,
+                                HotkeyCaptureTarget::Denoise => self.cfg.hotkey_denoise = spec,
+                                HotkeyCaptureTarget::VoiceChanger => {
+                                    self.cfg.hotkey_voice_changer = spec
+                                }
+                                HotkeyCaptureTarget::Ptt => self.cfg.hotkey_ptt = spec,
+                            }
+                            self.capturing_hotkey = None;
+                            self.sync_hotkeys();
+                            self.save_config();
+                        }
                     }
                 }
             }
         }
 
-        // Update Setup Wizard 3-second room noise calibration if active
-        if let Some(since) = self.wizard.calibrating_since {
-            let raw_db = self.engine.live.raw_level_db();
-            if raw_db.is_finite() {
-                self.wizard.cal_samples.push(raw_db);
-            }
-            if since.elapsed() >= Duration::from_secs(3) {
-                self.wizard.calibrating_since = None;
-                if !self.wizard.cal_samples.is_empty() {
-                    let sum: f32 = self.wizard.cal_samples.iter().copied().sum();
-                    let avg = sum / self.wizard.cal_samples.len() as f32;
-                    let rec_thresh = (avg + 8.0).clamp(-65.0, -25.0).round();
-                    self.wizard.calibrated_floor_db = Some(avg);
-                    self.cfg.threshold_db = rec_thresh;
-                    if avg > -45.0 {
-                        self.cfg.dereverb = self.cfg.dereverb.max(0.25);
+        // Update Setup Wizard 3-second room noise calibration if active and wizard is open
+        if self.wizard_open {
+            if let Some(since) = self.wizard.calibrating_since {
+                let raw_db = self.engine.live.raw_level_db();
+                if raw_db.is_finite() {
+                    self.wizard.cal_samples.push(raw_db);
+                }
+                if since.elapsed() >= Duration::from_secs(3) {
+                    self.wizard.calibrating_since = None;
+                    if !self.wizard.cal_samples.is_empty() {
+                        let sum: f32 = self.wizard.cal_samples.iter().copied().sum();
+                        let avg = sum / self.wizard.cal_samples.len() as f32;
+                        let rec_thresh = (avg + 8.0).clamp(-65.0, -25.0).round();
+                        self.wizard.calibrated_floor_db = Some(avg);
+                        self.cfg.auto_gate = false;
+                        self.cfg.threshold_db = rec_thresh;
+                        if avg > -45.0 {
+                            self.cfg.dereverb = self.cfg.dereverb.max(0.25);
+                        }
+                        self.sync_params();
                     }
-                    self.sync_params();
                 }
             }
         }
@@ -1033,6 +1152,275 @@ impl eframe::App for ClearWaveApp {
 }
 
 impl ClearWaveApp {
+    /// Renders the sleek Discord-style unified frameless titlebar.
+    #[allow(clippy::too_many_arguments)]
+    fn render_custom_titlebar(
+        &mut self,
+        ctx: &egui::Context,
+        pal: &Palette,
+        t: &Text,
+        gate_open: bool,
+        muted: bool,
+        eff_muted: bool,
+        latency_ms: f32,
+        active_engine: DenoiserKind,
+        feedback_detected: bool,
+    ) {
+        let visual_muted = muted || eff_muted;
+        let is_maximized = ctx.input(|i| i.viewport().maximized.unwrap_or(false));
+        let ptt_open = self.engine.live.ptt_open.load(Ordering::Relaxed);
+
+        let border_col = if visual_muted || feedback_detected {
+            pal.red
+        } else if self.cfg.voice_changer_enabled || self.rec_started.is_some() {
+            pal.accent
+        } else {
+            pal.border
+        };
+
+        let panel_resp = egui::TopBottomPanel::top("cw_titlebar")
+            .exact_height(36.0)
+            .show_separator_line(false)
+            .frame(
+                egui::Frame::NONE
+                    .fill(pal.card)
+                    .inner_margin(egui::Margin {
+                        left: 8,
+                        right: 6,
+                        top: 5,
+                        bottom: 5,
+                    }),
+            )
+            .show(ctx, |ui| {
+                let total_w = ui.available_width();
+                let tray_ok = self.tray.is_available();
+                let right_reserved = if tray_ok { 206.0 } else { 182.0 };
+                let left_budget = (total_w - right_reserved - 8.0).max(84.0);
+
+                ui.horizontal_centered(|ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    // 1. Left: clickable mini animated mascot (or vector drop) for quick Mute
+                    let mascot_resp = if self.cfg.ui.show_mascot {
+                        draw_mini_mascot(
+                            ui,
+                            self.anim_phase,
+                            self.smooth_level,
+                            gate_open,
+                            visual_muted,
+                            pal,
+                        )
+                    } else {
+                        draw_mini_drop_icon(ui, visual_muted, pal)
+                    };
+                    if mascot_resp.on_hover_text(t.mascot_mute_tip).clicked() {
+                        self.toggle_mute();
+                    }
+
+                    // 2. Title + compact live status pill (also draggable / double-click maximize)
+                    let left_start = ui.cursor().min;
+                    let title_resp = ui.add(
+                        egui::Label::new(
+                            egui::RichText::new("ClearWave")
+                                .size(13.0)
+                                .strong()
+                                .color(pal.text),
+                        )
+                        .selectable(false)
+                        .sense(Sense::click_and_drag()),
+                    );
+                    if title_resp.drag_started() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                    }
+                    if title_resp.double_clicked() {
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                    }
+
+                    // Compact live status pill (shown when space permits)
+                    let used_left = (ui.cursor().min.x - left_start.x) + 28.0;
+                    let status_room = left_budget - used_left;
+                    if status_room > 44.0 {
+                        let wide_status = status_room > 118.0;
+                        let (pill_txt, pill_col) = if muted {
+                            (t.muted_badge.to_string(), pal.red)
+                        } else if self.cfg.talk_mode == TalkMode::PushToMute && eff_muted {
+                            (t.ptm_muted_badge.to_string(), pal.red)
+                        } else if let Some(st) = self.rec_started {
+                            let left = 8u64.saturating_sub(st.elapsed().as_secs()).max(1);
+                            (format!("REC {left}s"), pal.red)
+                        } else if self.cfg.talk_mode == TalkMode::PushToTalk {
+                            (
+                                if ptt_open {
+                                    t.ptt_active_badge.to_string()
+                                } else {
+                                    t.ptt_standby_badge.to_string()
+                                },
+                                if ptt_open { pal.green } else { pal.gold },
+                            )
+                        } else if let Some((_, ref preset_name, _)) = self.active_auto_profile {
+                            (format!("Auto: {}", truncate(preset_name, 10)), pal.accent)
+                        } else if wide_status {
+                            (
+                                format!("{} • ~{:.0} ms", active_engine.short_name(), latency_ms),
+                                if self.cfg.denoise { pal.green } else { pal.gold },
+                            )
+                        } else {
+                            (
+                                active_engine.short_name().to_string(),
+                                if self.cfg.denoise { pal.green } else { pal.gold },
+                            )
+                        };
+
+                        let sp_resp = draw_titlebar_status_pill(
+                            ui,
+                            &pill_txt,
+                            pill_col,
+                            status_room.min(150.0),
+                            pal,
+                        );
+                        if sp_resp.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if sp_resp.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+
+                        if self.cfg.voice_changer_enabled
+                            && (left_budget - ((ui.cursor().min.x - left_start.x) + 28.0)) > 30.0
+                        {
+                            let vc_resp =
+                                draw_titlebar_status_pill(ui, "VC", pal.accent, 34.0, pal);
+                            if vc_resp.drag_started() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                            }
+                            if vc_resp.double_clicked() {
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(
+                                    !is_maximized,
+                                ));
+                            }
+                        }
+                    }
+
+                    // 3. Right-aligned compact tool & window buttons + middle drag spacer
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+
+                        // Close button (red hover fill; respects close_to_tray via ViewportCommand::Close)
+                        if tb_icon_close(ui, pal).on_hover_text(t.close_tip).clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                        }
+
+                        // Maximize / Restore
+                        if tb_icon_maximize(ui, pal, is_maximized)
+                            .on_hover_text(t.maximize_tip)
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+
+                        // Minimize
+                        if tb_icon_minimize(ui, pal)
+                            .on_hover_text(t.minimize_tip)
+                            .clicked()
+                        {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(true));
+                        }
+
+                        // Hide to tray (if available)
+                        if tray_ok {
+                            if tb_icon_tray(ui, pal)
+                                .on_hover_text(t.hide_to_tray_tip)
+                                .clicked()
+                            {
+                                self.hide_to_tray(ctx);
+                            }
+                        }
+
+                        // Subtle vertical divider between app tools and window controls
+                        ui.add_space(2.0);
+                        let (div_r, _) =
+                            ui.allocate_exact_size(Vec2::new(1.0, 14.0), Sense::hover());
+                        ui.painter().line_segment(
+                            [
+                                Pos2::new(div_r.center().x, div_r.top()),
+                                Pos2::new(div_r.center().x, div_r.bottom()),
+                            ],
+                            Stroke::new(1.0_f32, pal.border),
+                        );
+                        ui.add_space(2.0);
+
+                        // Pin (Always on top)
+                        if tb_icon_pin(ui, pal, self.always_on_top)
+                            .on_hover_text(t.pin_window_tip)
+                            .clicked()
+                        {
+                            self.always_on_top = !self.always_on_top;
+                            ctx.send_viewport_cmd(egui::ViewportCommand::WindowLevel(
+                                if self.always_on_top {
+                                    egui::WindowLevel::AlwaysOnTop
+                                } else {
+                                    egui::WindowLevel::Normal
+                                },
+                            ));
+                        }
+
+                        // Language switch (EN / RU)
+                        let lang_label = match self.cfg.lang {
+                            Lang::Ru => "EN",
+                            Lang::En => "RU",
+                        };
+                        if tb_btn_lang(ui, lang_label, pal).clicked() {
+                            self.cfg.lang = match self.cfg.lang {
+                                Lang::Ru => Lang::En,
+                                Lang::En => Lang::Ru,
+                            };
+                            self.save_config();
+                            self.tray.set_labels(TrayLabels::from(text(self.cfg.lang)));
+                        }
+
+                        // Customize palette
+                        if tb_icon_palette(ui, pal, self.customize_open)
+                            .on_hover_text(t.customize_tip)
+                            .clicked()
+                        {
+                            self.customize_open = !self.customize_open;
+                        }
+
+                        // Refresh audio devices
+                        if tb_icon_refresh(ui, pal)
+                            .on_hover_text(t.refresh_tip)
+                            .clicked()
+                        {
+                            self.refresh_devices();
+                        }
+
+                        // Middle draggable spacer filling all remaining room
+                        let drag_w = ui.available_width().max(4.0);
+                        let (_, drag_resp) = ui.allocate_exact_size(
+                            Vec2::new(drag_w, 24.0),
+                            Sense::click_and_drag(),
+                        );
+                        if drag_resp.drag_started() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::StartDrag);
+                        }
+                        if drag_resp.double_clicked() {
+                            ctx.send_viewport_cmd(egui::ViewportCommand::Maximized(!is_maximized));
+                        }
+                    });
+                });
+            });
+
+        // Subtle 1px bottom border tinted by live state
+        let r = panel_resp.response.rect;
+        ctx.layer_painter(panel_resp.response.layer_id).line_segment(
+            [
+                Pos2::new(r.left(), r.bottom() - 0.5),
+                Pos2::new(r.right(), r.bottom() - 0.5),
+            ],
+            Stroke::new(1.0_f32, border_col),
+        );
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn render_main_ui(
         &mut self,
@@ -1044,6 +1432,7 @@ impl ClearWaveApp {
         level_db: f32,
         gate_open: bool,
         muted: bool,
+        eff_muted: bool,
         latency_ms: f32,
         active_engine: crate::config::DenoiserKind,
         waveform: &[f32; 48],
@@ -1051,96 +1440,127 @@ impl ClearWaveApp {
     ) {
         let compact = self.cfg.ui.compact_mode;
         let gap_y = if compact { 6.0 } else { 8.0 };
+        let visual_muted = muted || eff_muted;
 
-        // ── 1. HEADER ──
-        let header_h = if self.cfg.ui.show_mascot { 48.0 } else { 38.0 };
-        bounded_row(ui, content_w, header_h, |ui| {
-            if self.cfg.ui.show_mascot {
-                draw_animated_logo(ui, self.anim_phase, self.smooth_level, gate_open, muted, pal);
-                ui.add_space(6.0);
-            }
-            ui.vertical(|ui| {
-                ui.add_space(1.0);
-                ui.label(
-                    egui::RichText::new("ClearWave")
-                        .size(if compact { 16.5 } else { 18.0 })
-                        .strong()
-                        .color(pal.text),
-                );
-                let ptt_open = self.engine.live.ptt_open.load(Ordering::Relaxed);
-                let (badge_txt, badge_col) = if muted {
-                    (
-                        format!("● {} • {}", t.muted_badge, active_engine.short_name()),
-                        pal.red,
+        // ── 1. CLASSIC HEADER (only when native decorations are active — avoids double header!) ──
+        if !self.use_custom_titlebar {
+            let header_h = if self.cfg.ui.show_mascot { 48.0 } else { 38.0 };
+            bounded_row(ui, content_w, header_h, |ui| {
+                if self.cfg.ui.show_mascot {
+                    if draw_animated_logo(
+                        ui,
+                        self.anim_phase,
+                        self.smooth_level,
+                        gate_open,
+                        visual_muted,
+                        pal,
                     )
-                } else if self.cfg.talk_mode == TalkMode::PushToTalk {
-                    (
-                        format!(
-                            "● {} • ~{:.0} ms",
-                            if ptt_open {
-                                t.ptt_active_badge
-                            } else {
-                                t.ptt_standby_badge
-                            },
-                            latency_ms
-                        ),
-                        if ptt_open { pal.green } else { pal.gold },
-                    )
-                } else if let Some((ref proc_name, ref preset_name, _)) = self.active_auto_profile {
-                    (
-                        format!(
-                            "● {} • Auto: {proc_name} → {preset_name}",
-                            active_engine.short_name()
-                        ),
-                        pal.accent,
-                    )
-                } else {
-                    (
-                        format!("● {} • ~{:.0} ms", active_engine.short_name(), latency_ms),
-                        if self.cfg.denoise { pal.green } else { pal.gold },
-                    )
-                };
-                ui.label(egui::RichText::new(badge_txt).size(11.5).color(badge_col));
-            });
-
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let lang_label = match self.cfg.lang {
-                    Lang::Ru => "EN",
-                    Lang::En => "RU",
-                };
-                if small_btn(ui, lang_label, 30.0, pal, false).clicked() {
-                    self.cfg.lang = match self.cfg.lang {
-                        Lang::Ru => Lang::En,
-                        Lang::En => Lang::Ru,
+                    .on_hover_text(t.mascot_mute_tip)
+                    .clicked()
+                    {
+                        self.toggle_mute();
+                    }
+                    ui.add_space(6.0);
+                }
+                ui.vertical(|ui| {
+                    ui.add_space(1.0);
+                    ui.label(
+                        egui::RichText::new("ClearWave")
+                            .size(if compact { 16.5 } else { 18.0 })
+                            .strong()
+                            .color(pal.text),
+                    );
+                    let ptt_open = self.engine.live.ptt_open.load(Ordering::Relaxed);
+                    let vc_suffix = if self.cfg.voice_changer_enabled {
+                        " • VC"
+                    } else {
+                        ""
                     };
-                    self.save_config();
-                    self.tray.set_labels(TrayLabels::from(text(self.cfg.lang)));
-                }
-                if icon_btn_palette(ui, pal, self.customize_open)
-                    .on_hover_text(t.customize_tip)
-                    .clicked()
-                {
-                    self.customize_open = !self.customize_open;
-                }
-                if small_btn(ui, "↻", 26.0, pal, false)
-                    .on_hover_text(t.refresh_tip)
-                    .clicked()
-                {
-                    self.refresh_devices();
-                }
-                if self.tray.is_available() {
-                    if icon_btn_tray(ui, pal)
-                        .on_hover_text(t.hide_to_tray_tip)
+                    let (badge_txt, badge_col) = if muted {
+                        (
+                            format!("● {} • {}", t.muted_badge, active_engine.short_name()),
+                            pal.red,
+                        )
+                    } else if self.cfg.talk_mode == TalkMode::PushToMute && eff_muted {
+                        (
+                            format!("● {} • {}", t.ptm_muted_badge, active_engine.short_name()),
+                            pal.red,
+                        )
+                    } else if self.cfg.talk_mode == TalkMode::PushToTalk {
+                        (
+                            format!(
+                                "● {} • ~{:.0} ms{vc_suffix}",
+                                if ptt_open {
+                                    t.ptt_active_badge
+                                } else {
+                                    t.ptt_standby_badge
+                                },
+                                latency_ms
+                            ),
+                            if ptt_open { pal.green } else { pal.gold },
+                        )
+                    } else if let Some((ref proc_name, ref preset_name, _)) =
+                        self.active_auto_profile
+                    {
+                        (
+                            format!(
+                                "● {} • Auto: {proc_name} → {preset_name}{vc_suffix}",
+                                active_engine.short_name()
+                            ),
+                            pal.accent,
+                        )
+                    } else {
+                        (
+                            format!(
+                                "● {} • ~{:.0} ms{vc_suffix}",
+                                active_engine.short_name(),
+                                latency_ms
+                            ),
+                            if self.cfg.denoise { pal.green } else { pal.gold },
+                        )
+                    };
+                    ui.label(egui::RichText::new(badge_txt).size(11.5).color(badge_col));
+                });
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 4.0;
+                    let lang_label = match self.cfg.lang {
+                        Lang::Ru => "EN",
+                        Lang::En => "RU",
+                    };
+                    if small_btn(ui, lang_label, 30.0, pal, false).clicked() {
+                        self.cfg.lang = match self.cfg.lang {
+                            Lang::Ru => Lang::En,
+                            Lang::En => Lang::Ru,
+                        };
+                        self.save_config();
+                        self.tray.set_labels(TrayLabels::from(text(self.cfg.lang)));
+                    }
+                    if icon_btn_palette(ui, pal, self.customize_open)
+                        .on_hover_text(t.customize_tip)
                         .clicked()
                     {
-                        self.hide_to_tray(ctx);
+                        self.customize_open = !self.customize_open;
                     }
-                }
+                    if small_btn(ui, "↻", 26.0, pal, false)
+                        .on_hover_text(t.refresh_tip)
+                        .clicked()
+                    {
+                        self.refresh_devices();
+                    }
+                    if self.tray.is_available() {
+                        if icon_btn_tray(ui, pal)
+                            .on_hover_text(t.hide_to_tray_tip)
+                            .clicked()
+                        {
+                            self.hide_to_tray(ctx);
+                        }
+                    }
+                });
             });
-        });
 
-        ui.add_space(gap_y);
+            ui.add_space(gap_y);
+        }
 
         // ── UPDATE NOTIFICATION BANNER ──
         if self.render_update_banner(ui, ctx, content_w, pal, t) {
@@ -1213,7 +1633,7 @@ impl ClearWaveApp {
                 self.peak_level,
                 level_db,
                 gate_open,
-                muted,
+                visual_muted,
                 self.anim_phase,
                 pal,
             );
@@ -1225,7 +1645,7 @@ impl ClearWaveApp {
                 level_db,
                 gate_open,
                 !self.cfg.auto_gate,
-                muted,
+                visual_muted,
                 pal,
             ) {
                 self.sync_params();
@@ -1244,6 +1664,7 @@ impl ClearWaveApp {
                 self.engine.live.aec_erle_db(),
                 self.engine.live.aec_active.load(Ordering::Relaxed),
                 self.engine.live.limiter_active.load(Ordering::Relaxed),
+                self.cfg.voice_changer_enabled,
                 pal,
             );
         });
@@ -1263,14 +1684,18 @@ impl ClearWaveApp {
             let w_mute = ((content_w - gap) * 0.62).max(100.0);
             let w_test = (content_w - gap - w_mute).max(70.0);
 
+            let ptm_muted = !muted && eff_muted && self.cfg.talk_mode == TalkMode::PushToMute;
+            let mute_btn_red = muted || ptm_muted;
             let mute_caption = if muted {
                 t.muted.to_string()
+            } else if ptm_muted {
+                t.ptm_muted_badge.to_string()
             } else if self.cfg.hotkeys_enabled && !self.cfg.hotkey_mute.is_empty() {
                 format!("{} ({})", t.mute, self.cfg.hotkey_mute)
             } else {
                 t.mute.to_string()
             };
-            let (m_fill, m_fg) = if muted {
+            let (m_fill, m_fg) = if mute_btn_red {
                 (pal.red, crate::theme::contrasting_text(pal.red))
             } else {
                 (pal.input_bg, pal.text)
@@ -1282,7 +1707,10 @@ impl ClearWaveApp {
                     .color(m_fg),
             )
             .fill(m_fill)
-            .stroke(Stroke::new(1.0_f32, if muted { pal.red } else { pal.border }))
+            .stroke(Stroke::new(
+                1.0_f32,
+                if mute_btn_red { pal.red } else { pal.border },
+            ))
             .corner_radius(CornerRadius::same(pal.btn_radius))
             .min_size(Vec2::new(w_mute, btn_h));
             if ui.add_sized([w_mute, btn_h], m_btn).clicked() {
@@ -1605,6 +2033,60 @@ impl ClearWaveApp {
             self.render_voice_fx_section(ui, content_w, pal, t);
         }
 
+        ui.add_space(if compact { 4.0 } else { 6.0 });
+
+        // ── 6c. COLLAPSIBLE VOICE CHANGER (PITCH, FORMANT, PRESETS, MIX) ──
+        let vc_arrow = if self.voice_changer_open { "▾" } else { "▸" };
+        bounded_row(ui, content_w, 24.0, |ui| {
+            if ui
+                .add(
+                    egui::Button::new(
+                        egui::RichText::new(format!("{vc_arrow} {}", t.voice_changer_section))
+                            .size(12.5)
+                            .color(if self.cfg.voice_changer_enabled {
+                                pal.accent
+                            } else {
+                                pal.muted_txt
+                            }),
+                    )
+                    .fill(Color32::TRANSPARENT),
+                )
+                .clicked()
+            {
+                self.voice_changer_open = !self.voice_changer_open;
+            }
+            if self.cfg.voice_changer_enabled {
+                let badge = self.cfg.voice_changer_preset.label(self.cfg.lang);
+                egui::Frame::NONE
+                    .fill(Color32::from_rgba_unmultiplied(
+                        pal.accent.r(),
+                        pal.accent.g(),
+                        pal.accent.b(),
+                        42,
+                    ))
+                    .stroke(Stroke::new(0.8_f32, pal.accent))
+                    .corner_radius(CornerRadius::same(pal.small_radius))
+                    .inner_margin(egui::Margin::symmetric(6, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            egui::RichText::new(badge)
+                                .size(10.5)
+                                .strong()
+                                .color(pal.accent),
+                        );
+                    });
+            }
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if pill_toggle(ui, &mut self.cfg.voice_changer_enabled, pal) {
+                    self.sync_params();
+                }
+            });
+        });
+        if self.voice_changer_open {
+            ui.add_space(4.0);
+            self.render_voice_changer_section(ui, content_w, pal, t);
+        }
+
         ui.add_space(gap_y);
 
         // ── 7. DEVICES CARD ──
@@ -1828,6 +2310,11 @@ impl ClearWaveApp {
                         self.cfg.hotkey_denoise.clone(),
                     ),
                     (
+                        HotkeyCaptureTarget::VoiceChanger,
+                        t.hotkey_vc_lbl,
+                        self.cfg.hotkey_voice_changer.clone(),
+                    ),
+                    (
                         HotkeyCaptureTarget::Ptt,
                         t.hotkey_ptt_lbl,
                         self.cfg.hotkey_ptt.clone(),
@@ -1929,6 +2416,7 @@ impl ClearWaveApp {
                     {
                         self.cfg.hotkey_mute = "Ctrl+Shift+M".to_string();
                         self.cfg.hotkey_denoise = "Ctrl+Shift+N".to_string();
+                        self.cfg.hotkey_voice_changer = "Ctrl+Shift+V".to_string();
                         self.cfg.hotkey_ptt = "F9".to_string();
                         self.capturing_hotkey = None;
                         self.sync_hotkeys();
@@ -2376,7 +2864,7 @@ impl ClearWaveApp {
                                 if let Some(real_mic) = self
                                     .inputs
                                     .iter()
-                                    .find(|m| !m.to_lowercase().contains("cable output"))
+                                    .find(|m| !is_loopback_input_name(m))
                                     .cloned()
                                 {
                                     self.cfg.mic = real_mic.clone();
@@ -2488,7 +2976,13 @@ impl ClearWaveApp {
                     }
                 });
                 if let Some(i) = del_idx {
+                    let deleted_name = self.cfg.custom_presets[i].name.clone();
                     self.cfg.custom_presets.remove(i);
+                    if self.new_rule_preset.1
+                        && self.new_rule_preset.0.eq_ignore_ascii_case(&deleted_name)
+                    {
+                        self.new_rule_preset = ("calls".to_string(), false);
+                    }
                     self.save_config();
                 }
             }
@@ -2779,6 +3273,136 @@ impl ClearWaveApp {
                 self.sync_params();
             }
         });
+    }
+
+    /// Renders collapsible Voice Changer card: Master toggle, 6 presets, Pitch, Formant & Mix.
+    fn render_voice_changer_section(
+        &mut self,
+        ui: &mut egui::Ui,
+        content_w: f32,
+        pal: &Palette,
+        t: &Text,
+    ) {
+        let lang = self.cfg.lang;
+        card_box(
+            ui,
+            content_w,
+            pal,
+            self.cfg.ui.compact_mode,
+            self.cfg.voice_changer_enabled,
+            |ui, inner_w| {
+                let mut changed = false;
+
+                // Master toggle row
+                bounded_row(ui, inner_w, 22.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(t.voice_changer_label)
+                            .size(12.5)
+                            .strong()
+                            .color(pal.text),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if pill_toggle(ui, &mut self.cfg.voice_changer_enabled, pal) {
+                            changed = true;
+                        }
+                    });
+                });
+
+                ui.add_space(5.0);
+
+                // 6 built-in Voice Changer presets
+                ui.horizontal_wrapped(|ui| {
+                    for &vp in &VoiceChangerPreset::BUILTIN {
+                        let sel = self.cfg.voice_changer_preset == vp;
+                        if seg_pill(ui, vp.label(lang), sel, pal).clicked() {
+                            self.cfg.apply_voice_changer_preset(vp);
+                            changed = true;
+                        }
+                    }
+                });
+
+                ui.add_space(6.0);
+
+                // 1. Pitch (-12..+12 semitones, step 0.5)
+                bounded_row(ui, inner_w, 20.0, |ui| {
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{}  {:+.1} st",
+                            t.vc_pitch, self.cfg.voice_changer_pitch
+                        ))
+                        .size(11.5)
+                        .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut self.cfg.voice_changer_pitch, -12.0..=12.0)
+                                    .step_by(0.5)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.cfg.voice_changer_preset = VoiceChangerPreset::Custom;
+                            changed = true;
+                        }
+                    });
+                });
+
+                // 2. Formant (-100%..+100%)
+                bounded_row(ui, inner_w, 20.0, |ui| {
+                    let mut fpct = (self.cfg.voice_changer_formant * 100.0).round();
+                    ui.label(
+                        egui::RichText::new(format!("{}  {:+.0}%", t.vc_formant, fpct))
+                            .size(11.5)
+                            .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut fpct, -100.0..=100.0)
+                                    .step_by(5.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.cfg.voice_changer_formant = (fpct / 100.0).clamp(-1.0, 1.0);
+                            self.cfg.voice_changer_preset = VoiceChangerPreset::Custom;
+                            changed = true;
+                        }
+                    });
+                });
+
+                // 3. Dry / Wet Mix (0%..100%)
+                bounded_row(ui, inner_w, 20.0, |ui| {
+                    let mut mpct = (self.cfg.voice_changer_mix * 100.0).round();
+                    ui.label(
+                        egui::RichText::new(format!("{}  {:.0}%", t.vc_mix, mpct))
+                            .size(11.5)
+                            .color(pal.muted_txt),
+                    );
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui
+                            .add(
+                                egui::Slider::new(&mut mpct, 0.0..=100.0)
+                                    .step_by(5.0)
+                                    .show_value(false)
+                                    .trailing_fill(true),
+                            )
+                            .changed()
+                        {
+                            self.cfg.voice_changer_mix = (mpct / 100.0).clamp(0.0, 1.0);
+                            changed = true;
+                        }
+                    });
+                });
+
+                if changed {
+                    self.sync_params();
+                }
+            },
+        );
     }
 
     /// Interactive 4-step First-Run Setup Wizard modal.
@@ -3078,7 +3702,18 @@ impl ClearWaveApp {
                                     )
                                     .clicked()
                                 {
-                                    self.apply_named_preset_live(p.id(), false);
+                                    let saved_cal_thresh = self
+                                        .wizard
+                                        .calibrated_floor_db
+                                        .map(|_| self.cfg.threshold_db);
+                                    let before = PresetSettings::from(&self.cfg);
+                                    if self.cfg.apply_named_preset(p.id(), false) {
+                                        if let Some(th) = saved_cal_thresh {
+                                            self.cfg.auto_gate = false;
+                                            self.cfg.threshold_db = th;
+                                        }
+                                        self.sync_preset(&before);
+                                    }
                                 }
                             }
                         });
@@ -3124,6 +3759,7 @@ impl ClearWaveApp {
                         )
                         .clicked()
                     {
+                        self.wizard.calibrating_since = None;
                         self.cfg.wizard_completed = true;
                         self.save_config();
                         self.engine.live.monitor_on.store(false, Ordering::Relaxed);
@@ -3188,6 +3824,7 @@ impl ClearWaveApp {
             open = false;
         }
         if !open && self.wizard_open {
+            self.wizard.calibrating_since = None;
             self.cfg.wizard_completed = true;
             self.save_config();
             self.engine.live.monitor_on.store(false, Ordering::Relaxed);
@@ -3371,6 +4008,10 @@ impl ClearWaveApp {
                 ui.checkbox(&mut self.cfg.ui.compact_mode, t.compact_mode);
                 ui.checkbox(&mut self.cfg.ui.show_mascot, t.show_mascot);
                 ui.checkbox(&mut self.cfg.ui.show_presets, t.show_presets);
+                ui.add_enabled(
+                    !platform::is_wayland(),
+                    egui::Checkbox::new(&mut self.cfg.ui.custom_titlebar, t.custom_titlebar_lbl),
+                );
             });
         });
     }
@@ -4231,7 +4872,378 @@ fn pill_toggle(ui: &mut egui::Ui, on: &mut bool, pal: &Palette) -> bool {
     changed
 }
 
-/// Animated ClearWave pixel-art Cyan Wave-Drop mascot in the header.
+/// Invisible 5px resize-edge handles around the border of a frameless window.
+fn render_resize_handles(ctx: &egui::Context) {
+    let rect = ctx.screen_rect();
+    if rect.width() < 80.0 || rect.height() < 80.0 {
+        return;
+    }
+    let edge = 5.0_f32;
+    let corner = 6.0_f32;
+    let strips: [(&str, Rect, egui::ResizeDirection, egui::CursorIcon); 8] = [
+        (
+            "cw_rsz_nw",
+            Rect::from_min_max(rect.min, Pos2::new(rect.left() + corner, rect.top() + edge)),
+            egui::ResizeDirection::NorthWest,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (
+            "cw_rsz_ne",
+            Rect::from_min_max(
+                Pos2::new(rect.right() - corner, rect.top()),
+                Pos2::new(rect.right(), rect.top() + edge),
+            ),
+            egui::ResizeDirection::NorthEast,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            "cw_rsz_sw",
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.bottom() - corner),
+                Pos2::new(rect.left() + corner, rect.bottom()),
+            ),
+            egui::ResizeDirection::SouthWest,
+            egui::CursorIcon::ResizeNeSw,
+        ),
+        (
+            "cw_rsz_se",
+            Rect::from_min_max(
+                Pos2::new(rect.right() - corner, rect.bottom() - corner),
+                rect.max,
+            ),
+            egui::ResizeDirection::SouthEast,
+            egui::CursorIcon::ResizeNwSe,
+        ),
+        (
+            "cw_rsz_n",
+            Rect::from_min_max(
+                Pos2::new(rect.left() + corner, rect.top()),
+                Pos2::new(rect.right() - corner, rect.top() + edge),
+            ),
+            egui::ResizeDirection::North,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            "cw_rsz_s",
+            Rect::from_min_max(
+                Pos2::new(rect.left() + corner, rect.bottom() - edge),
+                Pos2::new(rect.right() - corner, rect.bottom()),
+            ),
+            egui::ResizeDirection::South,
+            egui::CursorIcon::ResizeVertical,
+        ),
+        (
+            "cw_rsz_w",
+            Rect::from_min_max(
+                Pos2::new(rect.left(), rect.top() + edge),
+                Pos2::new(rect.left() + edge, rect.bottom() - corner),
+            ),
+            egui::ResizeDirection::West,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+        (
+            "cw_rsz_e",
+            Rect::from_min_max(
+                Pos2::new(rect.right() - edge, rect.top() + edge),
+                Pos2::new(rect.right(), rect.bottom() - corner),
+            ),
+            egui::ResizeDirection::East,
+            egui::CursorIcon::ResizeHorizontal,
+        ),
+    ];
+
+    for (id, r, dir, cursor) in strips {
+        if r.width() <= 0.5 || r.height() <= 0.5 {
+            continue;
+        }
+        egui::Area::new(egui::Id::new(id))
+            .order(egui::Order::Foreground)
+            .fixed_pos(r.min)
+            .movable(false)
+            .interactable(true)
+            .show(ctx, |ui| {
+                ui.spacing_mut().item_spacing = Vec2::ZERO;
+                let (_, resp) = ui.allocate_exact_size(r.size(), Sense::drag());
+                if resp.hovered() || resp.dragged() {
+                    ctx.set_cursor_icon(cursor);
+                }
+                if resp.drag_started() {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::BeginResize(dir));
+                }
+            });
+    }
+}
+
+/// Compact 24x24 live pixel-art mascot for the custom titlebar (clickable for quick Mute).
+fn draw_mini_mascot(
+    ui: &mut egui::Ui,
+    phase: f32,
+    level: f32,
+    voice: bool,
+    muted: bool,
+    pal: &Palette,
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(24.0, 24.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(pal.small_radius), pal.hover_bg);
+    }
+
+    if muted {
+        p.circle_stroke(
+            rect.center(),
+            10.5,
+            Stroke::new(
+                1.4_f32,
+                Color32::from_rgba_unmultiplied(pal.red.r(), pal.red.g(), pal.red.b(), 170),
+            ),
+        );
+    } else if voice && level > 0.08 {
+        let ripple = (phase * 0.35) % 1.0;
+        let glow_r = 7.5 + ripple * 4.2;
+        let alpha = ((1.0 - ripple) * (75.0 + level * 140.0)).clamp(0.0, 220.0) as u8;
+        p.circle_stroke(
+            rect.center(),
+            glow_r,
+            Stroke::new(1.3_f32, Color32::from_rgba_unmultiplied(0x22, 0xd3, 0xee, alpha)),
+        );
+    }
+
+    let mood = if muted {
+        MascotMood::Muted
+    } else if voice && level > 0.12 {
+        MascotMood::Speaking
+    } else {
+        MascotMood::Idle
+    };
+
+    let bob = phase.sin() * if voice && !muted { 1.0 } else { 0.45 };
+    let px = 1.25_f32;
+    let origin_x = rect.center().x - 8.0 * px;
+    let origin_y = rect.center().y - 8.0 * px + bob;
+
+    let grid = grid_for_mood(mood);
+    for (gy, row) in grid.iter().enumerate() {
+        for (gx, &ch) in row.as_bytes().iter().enumerate() {
+            if let Some([r, g, b, a]) = pixel_rgba(ch, muted) {
+                let x0 = origin_x + gx as f32 * px;
+                let y0 = origin_y + gy as f32 * px;
+                p.rect_filled(
+                    Rect::from_min_size(Pos2::new(x0, y0), Vec2::new(px + 0.15, px + 0.15)),
+                    CornerRadius::ZERO,
+                    Color32::from_rgba_unmultiplied(r, g, b, a),
+                );
+            }
+        }
+    }
+    resp
+}
+
+/// Minimalist vector Cyan drop icon when mascot animation is turned off (clickable for Mute).
+fn draw_mini_drop_icon(ui: &mut egui::Ui, muted: bool, pal: &Palette) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(22.0, 22.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    let p = ui.painter();
+    if resp.hovered() {
+        p.rect_filled(rect, CornerRadius::same(pal.small_radius), pal.hover_bg);
+    }
+    let c = rect.center();
+    let drop_col = if muted { pal.red } else { pal.accent };
+    p.circle_filled(Pos2::new(c.x, c.y + 2.0), 5.0, drop_col);
+    p.add(egui::Shape::convex_polygon(
+        vec![
+            Pos2::new(c.x, c.y - 7.0),
+            Pos2::new(c.x + 4.7, c.y + 1.0),
+            Pos2::new(c.x - 4.7, c.y + 1.0),
+        ],
+        drop_col,
+        Stroke::NONE,
+    ));
+    if muted {
+        p.line_segment(
+            [Pos2::new(c.x - 6.0, c.y - 6.0), Pos2::new(c.x + 6.0, c.y + 6.0)],
+            Stroke::new(1.8_f32, pal.text),
+        );
+    }
+    resp
+}
+
+/// Compact status pill in the custom titlebar (supports dragging & double-click maximize).
+fn draw_titlebar_status_pill(
+    ui: &mut egui::Ui,
+    text: &str,
+    col: Color32,
+    max_w: f32,
+    pal: &Palette,
+) -> egui::Response {
+    let font = egui::FontId::proportional(10.0);
+    let max_chars = ((max_w - 18.0) / 5.6).floor().max(4.0) as usize;
+    let disp = truncate(text, max_chars);
+    let galley = ui.fonts(|f| f.layout_no_wrap(disp, font, col));
+    let w = (galley.size().x + 17.0).min(max_w).max(26.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 18.0), Sense::click_and_drag());
+    let p = ui.painter();
+    let bg = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), if pal.is_light { 28 } else { 36 });
+    let border = Color32::from_rgba_unmultiplied(col.r(), col.g(), col.b(), 120);
+    p.rect_filled(rect, CornerRadius::same(9), bg);
+    p.rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(0.8_f32, border),
+        egui::StrokeKind::Inside,
+    );
+    p.circle_filled(Pos2::new(rect.left() + 6.5, rect.center().y), 2.5, col);
+    p.galley(
+        Pos2::new(rect.left() + 12.0, rect.center().y - galley.size().y * 0.5),
+        galley,
+        col,
+    );
+    resp
+}
+
+fn tb_btn_chrome(
+    ui: &mut egui::Ui,
+    size: Vec2,
+    pal: &Palette,
+    active: bool,
+    danger_hover: bool,
+) -> (Rect, egui::Response, Color32) {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    let p = ui.painter();
+    let (fill, fg) = if danger_hover && resp.hovered() {
+        (pal.red, crate::theme::contrasting_text(pal.red))
+    } else if active {
+        (pal.accent, pal.accent_text)
+    } else if resp.hovered() {
+        (pal.hover_bg, pal.text)
+    } else {
+        (Color32::TRANSPARENT, pal.muted_txt)
+    };
+    if fill != Color32::TRANSPARENT {
+        p.rect_filled(rect, CornerRadius::same(pal.small_radius), fill);
+    }
+    (rect, resp, fg)
+}
+
+fn tb_icon_refresh(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, false, false);
+    let p = ui.painter();
+    let c = rect.center();
+    let r = 4.6_f32;
+    let stroke = Stroke::new(1.4_f32, fg);
+    let mut pts = Vec::with_capacity(14);
+    for i in 0..=12 {
+        let ang = -0.35 + (i as f32 / 12.0) * 4.85;
+        pts.push(Pos2::new(c.x + r * ang.cos(), c.y + r * ang.sin()));
+    }
+    p.add(egui::Shape::line(pts, stroke));
+    // Arrowhead near top-right of arc
+    let tip = Pos2::new(c.x + r * (-0.35_f32).cos(), c.y + r * (-0.35_f32).sin());
+    p.line_segment([tip, Pos2::new(tip.x - 3.2, tip.y - 0.6)], stroke);
+    p.line_segment([tip, Pos2::new(tip.x + 0.4, tip.y - 3.2)], stroke);
+    resp
+}
+
+fn tb_icon_palette(ui: &mut egui::Ui, pal: &Palette, active: bool) -> egui::Response {
+    let (rect, resp, _) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, active, false);
+    let p = ui.painter();
+    let c = rect.center();
+    let d1 = if active { pal.accent_text } else { Color32::from_rgb(0x22, 0xd3, 0xee) };
+    let d2 = if active { pal.accent_text } else { Color32::from_rgb(0xf4, 0x3f, 0x5e) };
+    let d3 = if active { pal.accent_text } else { Color32::from_rgb(0xf5, 0x9e, 0x0b) };
+    p.circle_filled(Pos2::new(c.x, c.y - 3.8), 2.1, d1);
+    p.circle_filled(Pos2::new(c.x - 3.6, c.y + 2.6), 2.1, d2);
+    p.circle_filled(Pos2::new(c.x + 3.6, c.y + 2.6), 2.1, d3);
+    resp
+}
+
+fn tb_btn_lang(ui: &mut egui::Ui, label: &str, pal: &Palette) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(24.0, 22.0), pal, false, false);
+    ui.painter().text(
+        rect.center(),
+        egui::Align2::CENTER_CENTER,
+        label,
+        egui::FontId::proportional(10.5),
+        if resp.hovered() { pal.text } else { fg },
+    );
+    resp
+}
+
+fn tb_icon_pin(ui: &mut egui::Ui, pal: &Palette, pinned: bool) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, pinned, false);
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.4_f32, fg);
+    // Crisp pushpin icon: top cap, body, flange, needle
+    p.line_segment([Pos2::new(c.x - 3.2, c.y - 4.8), Pos2::new(c.x + 3.2, c.y - 4.8)], stroke);
+    p.line_segment([Pos2::new(c.x - 2.2, c.y - 4.8), Pos2::new(c.x - 2.2, c.y + 0.5)], stroke);
+    p.line_segment([Pos2::new(c.x + 2.2, c.y - 4.8), Pos2::new(c.x + 2.2, c.y + 0.5)], stroke);
+    p.line_segment([Pos2::new(c.x - 4.2, c.y + 0.5), Pos2::new(c.x + 4.2, c.y + 0.5)], stroke);
+    p.line_segment([Pos2::new(c.x, c.y + 0.5), Pos2::new(c.x, c.y + 5.5)], stroke);
+    resp
+}
+
+fn tb_icon_tray(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, false, false);
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.4_f32, fg);
+    p.line_segment([Pos2::new(c.x, c.y - 4.8), Pos2::new(c.x, c.y + 1.2)], stroke);
+    p.line_segment([Pos2::new(c.x - 3.0, c.y - 1.4), Pos2::new(c.x, c.y + 1.6)], stroke);
+    p.line_segment([Pos2::new(c.x + 3.0, c.y - 1.4), Pos2::new(c.x, c.y + 1.6)], stroke);
+    p.line_segment([Pos2::new(c.x - 4.6, c.y + 4.6), Pos2::new(c.x + 4.6, c.y + 4.6)], stroke);
+    resp
+}
+
+fn tb_icon_minimize(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, false, false);
+    let c = rect.center();
+    ui.painter().line_segment(
+        [Pos2::new(c.x - 4.5, c.y + 1.0), Pos2::new(c.x + 4.5, c.y + 1.0)],
+        Stroke::new(1.5_f32, fg),
+    );
+    resp
+}
+
+fn tb_icon_maximize(ui: &mut egui::Ui, pal: &Palette, maximized: bool) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(22.0, 22.0), pal, false, false);
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.3_f32, fg);
+    if maximized {
+        // Overlapping restore squares
+        let front = Rect::from_center_size(Pos2::new(c.x - 1.2, c.y + 1.2), Vec2::splat(7.2));
+        p.rect_stroke(front, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+        let bx0 = c.x - 2.6;
+        let by0 = c.y - 4.8;
+        let bx1 = c.x + 4.8;
+        let by1 = c.y + 2.6;
+        p.line_segment([Pos2::new(bx0, by0), Pos2::new(bx1, by0)], stroke);
+        p.line_segment([Pos2::new(bx1, by0), Pos2::new(bx1, by1)], stroke);
+    } else {
+        let sq = Rect::from_center_size(c, Vec2::splat(8.8));
+        p.rect_stroke(sq, CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+    }
+    resp
+}
+
+fn tb_icon_close(ui: &mut egui::Ui, pal: &Palette) -> egui::Response {
+    let (rect, resp, fg) = tb_btn_chrome(ui, Vec2::new(24.0, 22.0), pal, false, true);
+    let p = ui.painter();
+    let c = rect.center();
+    let stroke = Stroke::new(1.5_f32, fg);
+    p.line_segment([Pos2::new(c.x - 4.2, c.y - 4.2), Pos2::new(c.x + 4.2, c.y + 4.2)], stroke);
+    p.line_segment([Pos2::new(c.x + 4.2, c.y - 4.2), Pos2::new(c.x - 4.2, c.y + 4.2)], stroke);
+    resp
+}
+
+/// Animated ClearWave pixel-art Cyan Wave-Drop mascot in the header (clickable for quick Mute).
 fn draw_animated_logo(
     ui: &mut egui::Ui,
     phase: f32,
@@ -4239,8 +5251,11 @@ fn draw_animated_logo(
     voice: bool,
     muted: bool,
     pal: &Palette,
-) {
-    let (rect, _) = ui.allocate_exact_size(Vec2::new(48.0, 48.0), Sense::hover());
+) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(48.0, 48.0), Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
     let p = ui.painter();
 
     if muted {
@@ -4290,6 +5305,7 @@ fn draw_animated_logo(
             }
         }
     }
+    resp
 }
 
 /// Dispatches to the selected live audio visualizer style.
@@ -4614,6 +5630,7 @@ fn draw_dsp_telemetry_strip(
     aec_erle_db: f32,
     aec_active: bool,
     limiter_active: bool,
+    vc_on: bool,
     pal: &Palette,
 ) {
     let (rect, _) = ui.allocate_exact_size(Vec2::new(w, 16.0), Sense::hover());
@@ -4692,6 +5709,9 @@ fn draw_dsp_telemetry_strip(
     };
 
     draw_pill("LIM".to_string(), limiter_active, pal.red);
+    if vc_on {
+        draw_pill("VC".to_string(), true, pal.accent);
+    }
     if aec_active {
         let lbl = if aec_erle_db > 0.5 {
             format!("AEC -{aec_erle_db:.0}")
@@ -4749,6 +5769,9 @@ fn capture_egui_hotkey(ctx: &egui::Context) -> Option<CapturedHotkey> {
                     }
                     if modifiers.alt {
                         parts.push("Alt");
+                    }
+                    if (modifiers.command && !modifiers.ctrl) || modifiers.mac_cmd {
+                        parts.push("Super");
                     }
                     parts.push(name);
                     return Some(CapturedHotkey::Bound(parts.join("+")));
@@ -4859,6 +5882,38 @@ mod tests {
         cfg.import_preset_json(r#"{"ultra_low_latency":false}"#).unwrap();
         let changes = PresetChanges::between(&before, &cfg);
         assert!(!changes.rebind && changes.restart);
+    }
+
+    #[test]
+    fn auto_profile_skips_empty_needle_after_exe_strip() {
+        let rules = vec![
+            AppProfileRule {
+                process_name: ".exe".to_string(),
+                preset_name: "gaming".to_string(),
+                custom_preset: false,
+                enabled: true,
+            },
+            AppProfileRule {
+                process_name: "  .EXE  ".to_string(),
+                preset_name: "stream".to_string(),
+                custom_preset: false,
+                enabled: true,
+            },
+            AppProfileRule {
+                process_name: "Discord.exe".to_string(),
+                preset_name: "calls".to_string(),
+                custom_preset: false,
+                enabled: true,
+            },
+        ];
+        assert_eq!(
+            match_auto_profile_rule(&rules, &["notepad".to_string()]),
+            None
+        );
+        assert_eq!(
+            match_auto_profile_rule(&rules, &["discord".to_string()]),
+            Some(("Discord.exe".to_string(), "calls".to_string(), false))
+        );
     }
 
     #[test]

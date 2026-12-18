@@ -1,8 +1,8 @@
-use crate::config::{AppConfig, DenoiserKind, InputChannelMode, TalkMode};
+use crate::config::{AppConfig, DenoiserKind, InputChannelMode, TalkMode, VoiceChangerPreset};
 use crate::dsp::{
     rms_db, soft_headroom_guard, ChimeSynth, DcBlocker, DeEsser, Denoiser, EchoCanceller,
     FeedbackDetector, HighPassFilter, PeakLimiter, SampleDelayLine, SpectralDereverb,
-    VoiceCompressor, VoiceEq, DB_MIN, FRAME, SR,
+    VoiceChanger, VoiceCompressor, VoiceEq, DB_MIN, FRAME, SR,
 };
 use crate::logger;
 use ringbuf::traits::*;
@@ -26,7 +26,7 @@ mod backend {
     use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
     use cpal::{BufferSize, Device, SampleFormat, Stream, StreamConfig, SupportedBufferSize};
     use ringbuf::traits::*;
-    use ringbuf::{HeapProd, HeapRb};
+    use ringbuf::{HeapCons, HeapProd, HeapRb};
     use std::collections::VecDeque;
     use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
     use std::sync::Arc;
@@ -281,7 +281,8 @@ mod backend {
                     let frames = data.len() / ch;
                     fill_mono(frames, &mut mono_buf);
                     for (i, frame) in data.chunks_exact_mut(ch).enumerate() {
-                        let s = ((mono_buf[i].clamp(-1.0, 1.0) * 0.5 + 0.5) * 65535.0) as u16;
+                        let s = ((mono_buf[i].clamp(-1.0, 1.0) * 32767.0) + 32768.0)
+                            .clamp(0.0, 65535.0) as u16;
                         for slot in frame.iter_mut() {
                             *slot = s;
                         }
@@ -346,12 +347,13 @@ mod backend {
         in_dev: &Device,
         in_cfg: &StreamConfig,
         in_fmt: SampleFormat,
-        mut in_prod: HeapProd<f32>,
         channel_mode: Arc<AtomicU8>,
         stream_err: Arc<AtomicBool>,
-    ) -> Result<Stream, String> {
+    ) -> Result<(Stream, HeapCons<f32>), String> {
         let in_ch = in_cfg.channels.max(1) as usize;
         let in_sr = in_cfg.sample_rate.0;
+        let rb = HeapRb::<f32>::new(FRAME * 24);
+        let (mut in_prod, in_cons) = rb.split();
 
         let mut in_resampler = CubicResampler::new(in_sr, SR);
         let mut downmixer = StereoDownmixer::new();
@@ -403,42 +405,36 @@ mod backend {
         }
         .map_err(|e| format!("Failed to open microphone: {e}"))?;
 
-        Ok(in_stream)
+        Ok((in_stream, in_cons))
     }
 
     pub fn open_input_stream(
         mic_name: &str,
-        in_prod: HeapProd<f32>,
         ultra_low: bool,
         low_latency_buf: bool,
         channel_mode: Arc<AtomicU8>,
         stream_err: Arc<AtomicBool>,
-    ) -> Result<(InputHandle, u32), String> {
+    ) -> Result<(InputHandle, HeapCons<f32>, u32), String> {
         let Some(in_dev) = find_input_device(mic_name) else {
             return Err("No input microphone found".to_string());
         };
         let (mut in_cfg, in_fmt) = pick_input_config(&in_dev, low_latency_buf)?;
         let in_sr = in_cfg.sample_rate.0;
 
-        // If Fixed low-latency fails, fall back cleanly to Default buffer size
-        let in_stream = if !matches!(in_cfg.buffer_size, BufferSize::Default) {
-            let probe_rb = HeapRb::<f32>::new(FRAME * 4);
-            let (probe_prod, _) = probe_rb.split();
-            let can_fixed = build_input_for_cfg(
-                &in_dev,
-                &in_cfg,
-                in_fmt,
-                probe_prod,
-                Arc::clone(&channel_mode),
-                Arc::clone(&stream_err),
-            )
-            .is_ok();
-            if !can_fixed {
+        // Try Fixed low-latency buffer directly; only fall back to Default if the driver rejects it
+        let (in_stream, in_cons) = match build_input_for_cfg(
+            &in_dev,
+            &in_cfg,
+            in_fmt,
+            Arc::clone(&channel_mode),
+            Arc::clone(&stream_err),
+        ) {
+            Ok(v) => v,
+            Err(_) if !matches!(in_cfg.buffer_size, BufferSize::Default) => {
                 in_cfg.buffer_size = BufferSize::Default;
+                build_input_for_cfg(&in_dev, &in_cfg, in_fmt, channel_mode, stream_err)?
             }
-            build_input_for_cfg(&in_dev, &in_cfg, in_fmt, in_prod, channel_mode, stream_err)?
-        } else {
-            build_input_for_cfg(&in_dev, &in_cfg, in_fmt, in_prod, channel_mode, stream_err)?
+            Err(e) => return Err(e),
         };
 
         logger::info(
@@ -456,7 +452,7 @@ mod backend {
             .play()
             .map_err(|e| format!("Failed to start microphone: {e}"))?;
 
-        Ok((in_stream, in_sr))
+        Ok((in_stream, in_cons, in_sr))
     }
 
     /// Opens WASAPI system loopback capture on the selected speaker/monitor output device
@@ -604,8 +600,9 @@ mod backend {
                 move |data: &mut [u16], _| {
                     for frame in data.chunks_exact_mut(ch) {
                         let s = if pos < converted.len() {
-                            let v = (((converted[pos] * gain).clamp(-1.0, 1.0) * 0.5 + 0.5)
-                                * 65535.0) as u16;
+                            let v = (((converted[pos] * gain).clamp(-1.0, 1.0) * 32767.0)
+                                + 32768.0)
+                                .clamp(0.0, 65535.0) as u16;
                             pos += 1;
                             v
                         } else {
@@ -647,17 +644,23 @@ pub enum FeedbackRisk {
     OutputEqualsMonitor,
 }
 
+/// Returns `true` if the given input device name is a virtual loopback / mix endpoint
+/// rather than a physical microphone.
+pub fn is_loopback_input_name(name: &str) -> bool {
+    let l = name.to_lowercase();
+    l.contains("cable output")
+        || l.contains("vb-audio")
+        || l.contains("voicemeeter out")
+        || l.contains("clearwave virtual mic")
+        || l.contains("stereo mix")
+        || l.contains("стерео микшер")
+        || l.contains("what u hear")
+        || l.contains("loopback")
+}
+
 /// Checks if the selected input/output/monitor routing creates an acoustic or virtual feedback loop.
 pub fn detect_routing_feedback(mic: &str, output: &str, monitor: &str) -> Option<FeedbackRisk> {
-    let mic_l = mic.to_lowercase();
-    let mic_is_loopback = mic_l.contains("cable output")
-        || mic_l.contains("vb-audio")
-        || mic_l.contains("voicemeeter out")
-        || mic_l.contains("clearwave virtual mic")
-        || mic_l.contains("stereo mix")
-        || mic_l.contains("стерео микшер")
-        || mic_l.contains("what u hear")
-        || mic_l.contains("loopback");
+    let mic_is_loopback = is_loopback_input_name(mic);
 
     let out_active = !output.is_empty() && output != "__none__";
     if out_active && mic_is_loopback && is_virtual_device_name(output) {
@@ -686,6 +689,11 @@ pub struct AudioParams {
     pub dereverb: f32,
     pub aec_enabled: bool,
     pub aec_strength: f32,
+    pub voice_changer_enabled: bool,
+    pub voice_changer_preset: VoiceChangerPreset,
+    pub voice_changer_pitch: f32,
+    pub voice_changer_formant: f32,
+    pub voice_changer_mix: f32,
     pub phase_invert: bool,
     pub auto_gate: bool,
     pub threshold_db: f32,
@@ -719,6 +727,11 @@ impl From<&AppConfig> for AudioParams {
             dereverb: c.dereverb,
             aec_enabled: c.aec_enabled,
             aec_strength: c.aec_strength,
+            voice_changer_enabled: c.voice_changer_enabled,
+            voice_changer_preset: c.voice_changer_preset,
+            voice_changer_pitch: c.voice_changer_pitch,
+            voice_changer_formant: c.voice_changer_formant,
+            voice_changer_mix: c.voice_changer_mix,
             phase_invert: c.phase_invert,
             auto_gate: c.auto_gate,
             threshold_db: c.threshold_db,
@@ -736,6 +749,30 @@ impl From<&AppConfig> for AudioParams {
     }
 }
 
+fn estimate_latency_ms(
+    denoiser: DenoiserKind,
+    dereverb: f32,
+    voice_changer_enabled: bool,
+    voice_changer_mix: f32,
+    ultra_low_latency: bool,
+    wasapi_low_latency: bool,
+) -> f32 {
+    let io_ms = if wasapi_low_latency { 10.0 } else { 15.0 };
+    let denoiser_ms = match denoiser {
+        DenoiserKind::DeepFilterNet3 => 30.0,
+        DenoiserKind::RnNoise | DenoiserKind::SpectralSoft | DenoiserKind::SpectralStrong => 10.0,
+    };
+    let dereverb_ms = if dereverb > 0.01 { 10.0 } else { 0.0 };
+    let vc_ms = if voice_changer_enabled && voice_changer_mix >= 0.005 {
+        5.0
+    } else {
+        0.0
+    };
+    let lookahead_ms = if ultra_low_latency { 0.0 } else { 10.0 };
+    let prime_blocks = if ultra_low_latency { 1 } else { 2 };
+    io_ms + denoiser_ms + dereverb_ms + vc_ms + lookahead_ms + (prime_blocks as f32 * 10.0)
+}
+
 pub struct LiveState {
     pub level_db_bits: AtomicU32,
     pub raw_level_db_bits: AtomicU32,
@@ -750,6 +787,7 @@ pub struct LiveState {
     pub channel_mode_atomic: Arc<AtomicU8>,
     pub gate_open: AtomicBool,
     pub muted: AtomicBool,
+    pub effective_muted: AtomicBool,
     pub ptt_held: Arc<AtomicBool>,
     pub ptt_open: AtomicBool,
     pub monitor_on: AtomicBool,
@@ -785,6 +823,7 @@ impl LiveState {
             channel_mode_atomic: Arc::new(AtomicU8::new(initial_ch_mode.to_u8())),
             gate_open: AtomicBool::new(false),
             muted: AtomicBool::new(false),
+            effective_muted: AtomicBool::new(false),
             ptt_held: Arc::new(AtomicBool::new(false)),
             ptt_open: AtomicBool::new(false),
             monitor_on: AtomicBool::new(false),
@@ -907,6 +946,7 @@ pub struct AudioEngine {
     last_monitor_name: String,
     out_prod_slot: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
     mon_prod_slot: Arc<Mutex<Option<ringbuf::HeapProd<f32>>>>,
+    window_wake: Arc<Mutex<Option<crate::platform::WindowWake>>>,
 }
 
 impl AudioEngine {
@@ -925,6 +965,13 @@ impl AudioEngine {
             last_monitor_name: String::new(),
             out_prod_slot: Arc::new(Mutex::new(None)),
             mon_prod_slot: Arc::new(Mutex::new(None)),
+            window_wake: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_window_wake(&mut self, wake: crate::platform::WindowWake) {
+        if let Ok(mut guard) = self.window_wake.lock() {
+            *guard = Some(wake);
         }
     }
 
@@ -935,10 +982,14 @@ impl AudioEngine {
         if let Ok(mut p) = self.params.lock() {
             *p = AudioParams::from(cfg);
         }
-        let lookahead_ms = if cfg.ultra_low_latency { 0.0 } else { 10.0 };
-        let prime_blocks = if cfg.ultra_low_latency { 1 } else { 2 };
-        let io_ms = if cfg.wasapi_low_latency { 10.0 } else { 15.0 };
-        let est_ms = io_ms + 10.0 + lookahead_ms + (prime_blocks as f32 * 10.0);
+        let est_ms = estimate_latency_ms(
+            cfg.denoiser,
+            cfg.dereverb,
+            cfg.voice_changer_enabled,
+            cfg.voice_changer_mix,
+            cfg.ultra_low_latency,
+            cfg.wasapi_low_latency,
+        );
         self.live
             .latency_ms_bits
             .store(est_ms.to_bits(), Ordering::Relaxed);
@@ -954,7 +1005,16 @@ impl AudioEngine {
             e.clear();
         }
 
-        let (ultra_low, low_lat_buf, aec_enabled, fb_auto_mute) = self
+        let (
+            ultra_low,
+            low_lat_buf,
+            aec_enabled,
+            fb_auto_mute,
+            denoiser_kind,
+            dereverb_amt,
+            vc_enabled,
+            vc_mix,
+        ) = self
             .params
             .lock()
             .map(|p| {
@@ -963,9 +1023,22 @@ impl AudioEngine {
                     p.wasapi_low_latency,
                     p.aec_enabled,
                     p.feedback_auto_mute,
+                    p.denoiser,
+                    p.dereverb,
+                    p.voice_changer_enabled,
+                    p.voice_changer_mix,
                 )
             })
-            .unwrap_or((true, true, false, true));
+            .unwrap_or((
+                true,
+                true,
+                false,
+                true,
+                DenoiserKind::DeepFilterNet3,
+                0.0,
+                false,
+                0.0,
+            ));
         let prime_blocks = if ultra_low { 1 } else { 2 };
 
         // Feedback Loop Guard: refuse dangerous virtual-cable loop before opening streams
@@ -1048,12 +1121,8 @@ impl AudioEngine {
             }
         }
 
-        let in_rb = HeapRb::<f32>::new(FRAME * 24);
-        let (in_prod, mut in_cons) = in_rb.split();
-
-        let (in_stream, in_sr) = match backend::open_input_stream(
+        let (in_stream, mut in_cons, in_sr) = match backend::open_input_stream(
             mic_name,
-            in_prod,
             ultra_low,
             low_lat_buf,
             Arc::clone(&self.live.channel_mode_atomic),
@@ -1070,9 +1139,14 @@ impl AudioEngine {
         self.live.in_sample_rate.store(in_sr, Ordering::Relaxed);
         self.in_stream = Some(in_stream);
 
-        let lookahead_ms = if ultra_low { 0.0 } else { 10.0 };
-        let io_ms = if low_lat_buf { 10.0 } else { 15.0 };
-        let est_ms = io_ms + 10.0 + lookahead_ms + (prime_blocks as f32 * 10.0);
+        let est_ms = estimate_latency_ms(
+            denoiser_kind,
+            dereverb_amt,
+            vc_enabled,
+            vc_mix,
+            ultra_low,
+            low_lat_buf,
+        );
         self.live
             .latency_ms_bits
             .store(est_ms.to_bits(), Ordering::Relaxed);
@@ -1083,6 +1157,7 @@ impl AudioEngine {
         let live = Arc::clone(&self.live);
         let out_slot = Arc::clone(&self.out_prod_slot);
         let mon_slot = Arc::clone(&self.mon_prod_slot);
+        let window_wake = Arc::clone(&self.window_wake);
 
         self.worker = Some(thread::spawn(move || {
             crate::platform::boost_audio_thread_priority();
@@ -1093,6 +1168,7 @@ impl AudioEngine {
                 .unwrap_or(DenoiserKind::DeepFilterNet3);
             let mut active_kind = init_kind;
             let mut failed_kind: Option<DenoiserKind> = None;
+            let mut dsp_err_active = false;
             let t_init = Instant::now();
             let mut denoiser = match Denoiser::create(init_kind) {
                 Ok(d) => {
@@ -1116,6 +1192,7 @@ impl AudioEngine {
                         ),
                     );
                     *live.error.lock().unwrap() = format!("Denoiser fallback: {err}");
+                    dsp_err_active = true;
                     active_kind = DenoiserKind::RnNoise;
                     Denoiser::create(DenoiserKind::RnNoise)
                         .unwrap_or_else(|_| Denoiser::create(DenoiserKind::SpectralSoft).unwrap())
@@ -1132,6 +1209,7 @@ impl AudioEngine {
             let mut fb_det = FeedbackDetector::new();
             let mut hpf = HighPassFilter::new(80.0);
             let mut dereverb = SpectralDereverb::new();
+            let mut voice_changer = VoiceChanger::new();
             let mut eq = VoiceEq::new();
             let mut deesser = DeEsser::new();
             let mut comp = VoiceCompressor::new();
@@ -1207,7 +1285,10 @@ impl AudioEngine {
                             blocks_seen = 0;
                             comp.reset();
                             *live.active_engine.lock().unwrap() = active_kind;
-                            live.error.lock().unwrap().clear();
+                            if dsp_err_active {
+                                live.error.lock().unwrap().clear();
+                                dsp_err_active = false;
+                            }
                             logger::info(
                                 "DSP",
                                 format!(
@@ -1224,6 +1305,7 @@ impl AudioEngine {
                                 format!("Switch to {} failed: {err}", p.denoiser.label()),
                             );
                             *live.error.lock().unwrap() = err;
+                            dsp_err_active = true;
                         }
                     }
                 } else if p.denoiser == active_kind {
@@ -1271,6 +1353,11 @@ impl AudioEngine {
                         live.set_muted(true, false);
                         live.monitor_on.store(false, Ordering::Relaxed);
                         fb_det.reset();
+                        if let Ok(guard) = window_wake.lock() {
+                            if let Some(wake) = guard.as_ref() {
+                                wake.wake_from_bg();
+                            }
+                        }
                     }
                 }
 
@@ -1340,7 +1427,9 @@ impl AudioEngine {
                     let lf = lvl.max(-85.0);
                     floor_db = Some(match floor_db {
                         None => lf,
-                        Some(f) => (f + 0.05).min(lf),
+                        Some(f) if lf < f => lf,
+                        Some(f) if !gate_open => (f + 0.004).min(lf),
+                        Some(f) => f,
                     });
                 }
 
@@ -1389,6 +1478,7 @@ impl AudioEngine {
                 gate_open = voice && !effective_muted;
 
                 // Update live telemetry & mini-waveform
+                live.effective_muted.store(effective_muted, Ordering::Relaxed);
                 live.level_db_bits
                     .store(level_db.to_bits(), Ordering::Relaxed);
                 live.gate_open.store(gate_open, Ordering::Relaxed);
@@ -1413,6 +1503,20 @@ impl AudioEngine {
                     }
                     delay_line.pop_front().unwrap()
                 };
+
+                // 6. Real-Time Voice Changer (pitch, formant & character FX)
+                let vc_mix = if p.voice_changer_enabled {
+                    p.voice_changer_mix.clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                voice_changer.process_in_place(
+                    &mut yd,
+                    p.voice_changer_preset,
+                    p.voice_changer_pitch,
+                    p.voice_changer_formant,
+                    vc_mix,
+                );
 
                 // 6a. 3-Band Voice Equalizer
                 if p.eq_enabled {
@@ -1472,15 +1576,18 @@ impl AudioEngine {
                     let decay = 0.0316_f32.powf(10.0 / rel_ms);
                     let g1 = (g0 * decay).max(COMFORT_FLOOR);
                     gate_g = g1;
-                    let step_ratio = if g0 > 1e-6 {
-                        (g1 / g0).powf(inv_frame)
+                    if g0 > 1e-6 {
+                        let step_ratio = (g1 / g0).powf(inv_frame);
+                        let mut g = g0;
+                        for i in 0..FRAME {
+                            out_frame[i] = yd[i] * g;
+                            g *= step_ratio;
+                        }
                     } else {
-                        1.0
-                    };
-                    let mut g = g0;
-                    for i in 0..FRAME {
-                        out_frame[i] = yd[i] * g;
-                        g *= step_ratio;
+                        for i in 0..FRAME {
+                            let g = g0 + (g1 - g0) * (i as f32 * inv_frame);
+                            out_frame[i] = yd[i] * g;
+                        }
                     }
                 }
                 let lim_hit = limiter.process_in_place(&mut out_frame);
@@ -1507,6 +1614,8 @@ impl AudioEngine {
                     if let Some(prod) = guard.as_mut() {
                         if prod.occupied_len() < FRAME * 6 {
                             let _ = prod.push_slice(&out_frame);
+                        } else {
+                            live.xrun_count.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 }
@@ -1595,6 +1704,7 @@ impl AudioEngine {
             .level_db_bits
             .store(DB_MIN.to_bits(), Ordering::Relaxed);
         self.live.gate_open.store(false, Ordering::Relaxed);
+        self.live.effective_muted.store(false, Ordering::Relaxed);
         self.live.aec_active.store(false, Ordering::Relaxed);
     }
 
@@ -1738,6 +1848,16 @@ pub fn run_selftest() -> Result<String, String> {
     let mut derev = SpectralDereverb::new();
     derev.process_in_place(&mut output, 0.4);
 
+    let mut vc = VoiceChanger::new();
+    for preset in VoiceChangerPreset::BUILTIN {
+        let (pitch, formant) = preset.params();
+        let mut vc_buf = output;
+        vc.process_in_place(&mut vc_buf, preset, pitch, formant, 1.0);
+        if !vc_buf.iter().all(|s| s.is_finite()) {
+            return Err(format!("VoiceChanger selftest failed for preset {preset:?}"));
+        }
+    }
+
     let mut eq = VoiceEq::new();
     eq.set_gains(3.0, -1.0, 3.0);
     eq.process_in_place(&mut output);
@@ -1811,5 +1931,37 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn loopback_input_name_matches_virtual_and_mix_inputs_only() {
+        for loopback in [
+            "Stereo Mix (Realtek High Definition Audio)",
+            "Стерео микшер (Realtek Audio)",
+            "CABLE Output (VB-Audio Virtual Cable)",
+            "VB-Audio Point",
+            "VoiceMeeter Output (VB-Audio VoiceMeeter VAIO)",
+            "ClearWave Virtual Mic",
+            "What U Hear (Sound Blaster)",
+            "Monitor Loopback",
+        ] {
+            assert!(
+                is_loopback_input_name(loopback),
+                "expected loopback input match for '{loopback}'"
+            );
+        }
+
+        for mic in [
+            "HyperX QuadCast S",
+            "Blue Yeti Stereo Microphone",
+            "Shure MV7 USB Microphone",
+            "Microphone (Realtek(R) Audio)",
+            "Focusrite Scarlett 2i2 USB",
+        ] {
+            assert!(
+                !is_loopback_input_name(mic),
+                "regular mic '{mic}' must not be flagged as loopback"
+            );
+        }
     }
 }

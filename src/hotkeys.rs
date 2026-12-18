@@ -12,6 +12,7 @@ use std::time::Duration;
 pub enum HotkeyAction {
     ToggleMute,
     ToggleDenoise,
+    ToggleVoiceChanger,
 }
 
 /// Parses a human-readable hotkey spec like `"Ctrl+Shift+M"` or `"Alt+F8"` into a `HotKey`.
@@ -218,26 +219,130 @@ impl PttState {
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
+fn to_xkb_keysym(k: &str) -> Option<&'static str> {
+    match k {
+        "f1" => Some("F1"),
+        "f2" => Some("F2"),
+        "f3" => Some("F3"),
+        "f4" => Some("F4"),
+        "f5" => Some("F5"),
+        "f6" => Some("F6"),
+        "f7" => Some("F7"),
+        "f8" => Some("F8"),
+        "f9" => Some("F9"),
+        "f10" => Some("F10"),
+        "f11" => Some("F11"),
+        "f12" => Some("F12"),
+        "tab" => Some("Tab"),
+        "space" => Some("space"),
+        "capslock" | "caps" => Some("Caps_Lock"),
+        "insert" | "ins" => Some("Insert"),
+        "delete" | "del" => Some("Delete"),
+        "home" => Some("Home"),
+        "end" => Some("End"),
+        "pageup" | "pgup" => Some("Page_Up"),
+        "pagedown" | "pgdn" => Some("Page_Down"),
+        "backquote" | "`" | "~" => Some("grave"),
+        "minus" | "-" => Some("minus"),
+        "equal" | "=" => Some("equal"),
+        "pause" => Some("Pause"),
+        "scrolllock" => Some("Scroll_Lock"),
+        "numpad0" | "num0" => Some("KP_0"),
+        "numpad1" | "num1" => Some("KP_1"),
+        "numpad2" | "num2" => Some("KP_2"),
+        "numpad3" | "num3" => Some("KP_3"),
+        "numpad4" | "num4" => Some("KP_4"),
+        "numpad5" | "num5" => Some("KP_5"),
+        "numpad6" | "num6" => Some("KP_6"),
+        "numpad7" | "num7" => Some("KP_7"),
+        "numpad8" | "num8" => Some("KP_8"),
+        "numpad9" | "num9" => Some("KP_9"),
+        _ => None,
+    }
+}
+
+#[cfg(any(target_os = "linux", test))]
 fn to_wayland_trigger(spec: &str, fallback: &str) -> String {
     let mut out = String::new();
-    let mut key = String::new();
+    let mut key: Option<String> = None;
     for raw in spec.split('+') {
         let p = raw.trim();
-        match p.to_lowercase().as_str() {
+        let lower = p.to_lowercase();
+        match lower.as_str() {
             "ctrl" | "control" => out.push_str("<Control>"),
             "shift" => out.push_str("<Shift>"),
             "alt" => out.push_str("<Alt>"),
-            "super" | "win" | "meta" => out.push_str("<Super>"),
+            "super" | "win" | "meta" | "cmd" => out.push_str("<Super>"),
             "" => {}
-            other => key = other.to_string(),
+            other => {
+                if let Some(sym) = to_xkb_keysym(other) {
+                    key = Some(sym.to_string());
+                } else if other.len() == 1 {
+                    let b = other.as_bytes()[0];
+                    if b.is_ascii_lowercase() || b.is_ascii_digit() {
+                        key = Some(other.to_string());
+                    }
+                }
+            }
         }
     }
-    if key.is_empty() {
-        fallback.to_string()
-    } else {
-        out.push_str(&key);
-        out
+    match key {
+        Some(k) => {
+            out.push_str(&k);
+            out
+        }
+        None => fallback.to_string(),
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PortalCancel {
+    cancelled: AtomicBool,
+    waker: Mutex<Option<std::task::Waker>>,
+}
+
+#[cfg(target_os = "linux")]
+impl PortalCancel {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            cancelled: AtomicBool::new(false),
+            waker: Mutex::new(None),
+        })
+    }
+
+    fn cancel(&self) {
+        self.cancelled.store(true, Ordering::Release);
+        if let Some(w) = self.waker.lock().unwrap().take() {
+            w.wake();
+        }
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire)
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct WaitCancel(Arc<PortalCancel>);
+
+#[cfg(target_os = "linux")]
+impl std::future::Future for WaitCancel {
+    type Output = ();
+
+    fn poll(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<()> {
+        if self.0.is_cancelled() {
+            return std::task::Poll::Ready(());
+        }
+        *self.0.waker.lock().unwrap() = Some(cx.waker().clone());
+        if self.0.is_cancelled() {
+            std::task::Poll::Ready(())
+        } else {
+            std::task::Poll::Pending
+        }
     }
 }
 
@@ -246,21 +351,36 @@ pub struct HotkeyController {
     manager: Option<GlobalHotKeyManager>,
     hk_mute: Option<HotKey>,
     hk_denoise: Option<HotKey>,
+    hk_vc: Option<HotKey>,
     #[cfg(not(windows))]
     hk_ptt: Option<HotKey>,
     mute_id: Arc<AtomicU32>,
     denoise_id: Arc<AtomicU32>,
+    vc_id: Arc<AtomicU32>,
     #[cfg(not(windows))]
     ptt_id: Arc<AtomicU32>,
     ptt: Arc<Mutex<PttState>>,
     #[cfg(target_os = "linux")]
-    wayland_portal_started: bool,
+    wayland_portal_gen: Arc<AtomicU32>,
+    #[cfg(target_os = "linux")]
+    wayland_portal_cancel: Option<Arc<PortalCancel>>,
+    #[cfg(target_os = "linux")]
+    wayland_portal_specs: Option<(String, String, String, String)>,
     #[cfg(target_os = "linux")]
     tx: Sender<HotkeyAction>,
     #[cfg(target_os = "linux")]
     wake: WindowWake,
     #[cfg(target_os = "linux")]
-    last_specs: (String, String, String),
+    last_specs: (String, String, String, String),
+}
+
+#[cfg(target_os = "linux")]
+impl Drop for HotkeyController {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.wayland_portal_cancel.take() {
+            cancel.cancel();
+        }
+    }
 }
 
 impl HotkeyController {
@@ -269,6 +389,7 @@ impl HotkeyController {
         enabled: bool,
         mute_spec: &str,
         denoise_spec: &str,
+        vc_spec: &str,
         ptt_spec: &str,
         talk_mode: TalkMode,
         ptt_held: Arc<AtomicBool>,
@@ -285,17 +406,22 @@ impl HotkeyController {
                 manager: None,
                 hk_mute: None,
                 hk_denoise: None,
+                hk_vc: None,
                 hk_ptt: None,
                 mute_id: Arc::new(AtomicU32::new(0)),
                 denoise_id: Arc::new(AtomicU32::new(0)),
+                vc_id: Arc::new(AtomicU32::new(0)),
                 ptt_id: Arc::new(AtomicU32::new(0)),
                 ptt,
-                wayland_portal_started: false,
+                wayland_portal_gen: Arc::new(AtomicU32::new(0)),
+                wayland_portal_cancel: None,
+                wayland_portal_specs: None,
                 tx,
                 wake,
                 last_specs: (
                     mute_spec.to_string(),
                     denoise_spec.to_string(),
+                    vc_spec.to_string(),
                     ptt_spec.to_string(),
                 ),
             };
@@ -308,6 +434,7 @@ impl HotkeyController {
         let manager = GlobalHotKeyManager::new().ok();
         let hk_mute = parse_hotkey(mute_spec);
         let hk_denoise = parse_hotkey(denoise_spec);
+        let hk_vc = parse_hotkey(vc_spec);
         #[cfg(not(windows))]
         let hk_ptt = if talk_mode != TalkMode::VoiceActivity {
             parse_hotkey(ptt_spec)
@@ -317,10 +444,9 @@ impl HotkeyController {
 
         let mute_id = Arc::new(AtomicU32::new(hk_mute.map(|h| h.id()).unwrap_or(0)));
         let denoise_id = Arc::new(AtomicU32::new(hk_denoise.map(|h| h.id()).unwrap_or(0)));
+        let vc_id = Arc::new(AtomicU32::new(hk_vc.map(|h| h.id()).unwrap_or(0)));
         #[cfg(not(windows))]
         let ptt_id = Arc::new(AtomicU32::new(hk_ptt.map(|h| h.id()).unwrap_or(0)));
-        #[cfg(windows)]
-        let ptt_id = Arc::new(AtomicU32::new(0));
 
         #[cfg(target_os = "linux")]
         let tx_clone = tx.clone();
@@ -335,14 +461,36 @@ impl HotkeyController {
                 if let Some(hk) = hk_denoise {
                     let _ = mgr.register(hk);
                 }
+                if let Some(hk) = hk_vc {
+                    let _ = mgr.register(hk);
+                }
                 #[cfg(not(windows))]
                 if let Some(hk) = hk_ptt {
                     let _ = mgr.register(hk);
                 }
             }
+            logger::info(
+                "HOTKEY",
+                format!(
+                    "Global hotkeys initialized (Mute={mute_spec}, Denoise={denoise_spec}, VC={vc_spec}, PTT={ptt_spec})"
+                ),
+            );
+        } else {
+            #[cfg(windows)]
+            logger::warn(
+                "HOTKEY",
+                "Global hotkey manager unavailable; Windows PTT/PTM polling remains active",
+            );
+            #[cfg(not(windows))]
+            logger::warn("HOTKEY", "Global hotkey manager unavailable");
+        }
 
+        let has_manager = manager.is_some();
+        if has_manager || cfg!(windows) {
             let m_id = Arc::clone(&mute_id);
             let d_id = Arc::clone(&denoise_id);
+            let v_id = Arc::clone(&vc_id);
+            #[cfg(not(windows))]
             let p_id = Arc::clone(&ptt_id);
             let ptt_bg = Arc::clone(&ptt);
             let flag_bg = Arc::clone(&enabled_flag);
@@ -350,28 +498,39 @@ impl HotkeyController {
                 .name("clearwave-hotkeys".to_string())
                 .spawn(move || loop {
                     let mut woke = false;
-                    let mid = m_id.load(Ordering::Relaxed);
-                    let did = d_id.load(Ordering::Relaxed);
 
-                    while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
-                        if !flag_bg.load(Ordering::Relaxed) {
-                            continue;
-                        }
-                        if ev.state == HotKeyState::Pressed {
-                            if mid != 0 && ev.id == mid {
-                                let _ = tx.send(HotkeyAction::ToggleMute);
-                                woke = true;
-                                continue;
-                            } else if did != 0 && ev.id == did {
-                                let _ = tx.send(HotkeyAction::ToggleDenoise);
-                                woke = true;
+                    if has_manager {
+                        let mid = m_id.load(Ordering::Relaxed);
+                        let did = d_id.load(Ordering::Relaxed);
+                        let vid = v_id.load(Ordering::Relaxed);
+
+                        while let Ok(ev) = GlobalHotKeyEvent::receiver().try_recv() {
+                            if !flag_bg.load(Ordering::Relaxed) {
                                 continue;
                             }
-                        }
-                        let state = ptt_bg.lock().unwrap();
-                        let pid = p_id.load(Ordering::Relaxed);
-                        if pid != 0 && ev.id == pid {
-                            woke |= state.set(ev.state == HotKeyState::Pressed);
+                            if ev.state == HotKeyState::Pressed {
+                                if mid != 0 && ev.id == mid {
+                                    let _ = tx.send(HotkeyAction::ToggleMute);
+                                    woke = true;
+                                    continue;
+                                } else if did != 0 && ev.id == did {
+                                    let _ = tx.send(HotkeyAction::ToggleDenoise);
+                                    woke = true;
+                                    continue;
+                                } else if vid != 0 && ev.id == vid {
+                                    let _ = tx.send(HotkeyAction::ToggleVoiceChanger);
+                                    woke = true;
+                                    continue;
+                                }
+                            }
+                            #[cfg(not(windows))]
+                            {
+                                let state = ptt_bg.lock().unwrap();
+                                let pid = p_id.load(Ordering::Relaxed);
+                                if pid != 0 && ev.id == pid {
+                                    woke |= state.set(ev.state == HotKeyState::Pressed);
+                                }
+                            }
                         }
                     }
 
@@ -387,15 +546,6 @@ impl HotkeyController {
                     }
                     std::thread::sleep(Duration::from_millis(15));
                 });
-
-            logger::info(
-                "HOTKEY",
-                format!(
-                    "Global hotkeys initialized (Mute={mute_spec}, Denoise={denoise_spec}, PTT={ptt_spec})"
-                ),
-            );
-        } else {
-            logger::warn("HOTKEY", "Global hotkey manager unavailable");
         }
 
         Self {
@@ -403,15 +553,21 @@ impl HotkeyController {
             manager,
             hk_mute,
             hk_denoise,
+            hk_vc,
             #[cfg(not(windows))]
             hk_ptt,
             mute_id,
             denoise_id,
+            vc_id,
             #[cfg(not(windows))]
             ptt_id,
             ptt,
             #[cfg(target_os = "linux")]
-            wayland_portal_started: false,
+            wayland_portal_gen: Arc::new(AtomicU32::new(0)),
+            #[cfg(target_os = "linux")]
+            wayland_portal_cancel: None,
+            #[cfg(target_os = "linux")]
+            wayland_portal_specs: None,
             #[cfg(target_os = "linux")]
             tx: tx_clone,
             #[cfg(target_os = "linux")]
@@ -420,6 +576,7 @@ impl HotkeyController {
             last_specs: (
                 mute_spec.to_string(),
                 denoise_spec.to_string(),
+                vc_spec.to_string(),
                 ptt_spec.to_string(),
             ),
         }
@@ -427,20 +584,39 @@ impl HotkeyController {
 
     #[cfg(target_os = "linux")]
     fn start_wayland_portal(&mut self) {
-        if self.wayland_portal_started {
+        if self.wayland_portal_cancel.is_some()
+            && self.wayland_portal_specs.as_ref() == Some(&self.last_specs)
+        {
             return;
         }
-        self.wayland_portal_started = true;
+        if let Some(prev) = self.wayland_portal_cancel.take() {
+            prev.cancel();
+        }
+        let generation = self.wayland_portal_gen.fetch_add(1, Ordering::AcqRel) + 1;
+        let cancel = PortalCancel::new();
+        self.wayland_portal_cancel = Some(Arc::clone(&cancel));
+        self.wayland_portal_specs = Some(self.last_specs.clone());
+
         let tx_portal = self.tx.clone();
         let wake_portal = self.wake.clone();
         let flag_portal = Arc::clone(&self.enabled);
         let ptt = Arc::clone(&self.ptt);
+        let gen_counter = Arc::clone(&self.wayland_portal_gen);
         let specs = self.last_specs.clone();
         let _ = std::thread::Builder::new()
             .name("clearwave-wayland-hotkeys".to_string())
             .spawn(move || {
-                let result = run_wayland_portal_hotkeys(flag_portal, &ptt, specs, tx_portal, wake_portal);
-                ptt.lock().unwrap().set(false);
+                let result = run_wayland_portal_hotkeys(
+                    flag_portal,
+                    &ptt,
+                    specs,
+                    tx_portal,
+                    wake_portal,
+                    cancel,
+                );
+                if gen_counter.load(Ordering::Acquire) == generation {
+                    ptt.lock().unwrap().set(false);
+                }
                 if let Err(err) = result {
                     logger::info(
                         "HOTKEY",
@@ -453,12 +629,13 @@ impl HotkeyController {
             });
     }
 
-    /// Rebinds Mute, Denoise, and Push-to-Talk hotkeys live without restarting ClearWave.
+    /// Rebinds Mute, Denoise, Voice Changer, and Push-to-Talk hotkeys live without restarting ClearWave.
     pub fn rebind(
         &mut self,
         enabled: bool,
         mute_spec: &str,
         denoise_spec: &str,
+        vc_spec: &str,
         ptt_spec: &str,
         talk_mode: TalkMode,
     ) {
@@ -471,11 +648,12 @@ impl HotkeyController {
             self.last_specs = (
                 mute_spec.to_string(),
                 denoise_spec.to_string(),
+                vc_spec.to_string(),
                 ptt_spec.to_string(),
             );
             if crate::platform::is_wayland() {
                 drop(state);
-                if enabled && !self.wayland_portal_started {
+                if enabled {
                     self.start_wayland_portal();
                 }
                 return;
@@ -490,6 +668,9 @@ impl HotkeyController {
             if let Some(old) = self.hk_denoise.take() {
                 let _ = mgr.unregister(old);
             }
+            if let Some(old) = self.hk_vc.take() {
+                let _ = mgr.unregister(old);
+            }
             #[cfg(not(windows))]
             if let Some(old) = self.hk_ptt.take() {
                 let _ = mgr.unregister(old);
@@ -497,10 +678,13 @@ impl HotkeyController {
 
             let new_mute = parse_hotkey(mute_spec);
             let new_denoise = parse_hotkey(denoise_spec);
+            let new_vc = parse_hotkey(vc_spec);
             self.mute_id
                 .store(new_mute.map(|h| h.id()).unwrap_or(0), Ordering::Relaxed);
             self.denoise_id
                 .store(new_denoise.map(|h| h.id()).unwrap_or(0), Ordering::Relaxed);
+            self.vc_id
+                .store(new_vc.map(|h| h.id()).unwrap_or(0), Ordering::Relaxed);
 
             #[cfg(not(windows))]
             let new_ptt = if talk_mode != TalkMode::VoiceActivity {
@@ -519,6 +703,9 @@ impl HotkeyController {
                 if let Some(hk) = new_denoise {
                     let _ = mgr.register(hk);
                 }
+                if let Some(hk) = new_vc {
+                    let _ = mgr.register(hk);
+                }
                 #[cfg(not(windows))]
                 if let Some(hk) = new_ptt {
                     let _ = mgr.register(hk);
@@ -526,6 +713,7 @@ impl HotkeyController {
             }
             self.hk_mute = new_mute;
             self.hk_denoise = new_denoise;
+            self.hk_vc = new_vc;
             #[cfg(not(windows))]
             {
                 self.hk_ptt = new_ptt;
@@ -533,7 +721,7 @@ impl HotkeyController {
             logger::info(
                 "HOTKEY",
                 format!(
-                    "Rebound hotkeys (enabled={enabled}, Mute={mute_spec}, Denoise={denoise_spec}, PTT={ptt_spec}, mode={talk_mode:?})"
+                    "Rebound hotkeys (enabled={enabled}, Mute={mute_spec}, Denoise={denoise_spec}, VC={vc_spec}, PTT={ptt_spec}, mode={talk_mode:?})"
                 ),
             );
         }
@@ -544,31 +732,44 @@ impl HotkeyController {
 fn run_wayland_portal_hotkeys(
     enabled: Arc<AtomicBool>,
     ptt: &Mutex<PttState>,
-    specs: (String, String, String),
+    specs: (String, String, String, String),
     tx: Sender<HotkeyAction>,
     wake: WindowWake,
+    cancel: Arc<PortalCancel>,
 ) -> Result<(), String> {
     use ashpd::desktop::global_shortcuts::{GlobalShortcuts, NewShortcut};
     use futures_lite::StreamExt;
 
     futures_lite::future::block_on(async move {
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let proxy = GlobalShortcuts::new()
             .await
             .map_err(|e| format!("proxy init: {e}"))?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
         let session = proxy
             .create_session(Default::default())
             .await
             .map_err(|e| format!("session create: {e}"))?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
 
         let trig_mute = to_wayland_trigger(&specs.0, "<Control><Shift>m");
         let trig_denoise = to_wayland_trigger(&specs.1, "<Control><Shift>n");
-        let trig_ptt = to_wayland_trigger(&specs.2, "F9");
+        let trig_vc = to_wayland_trigger(&specs.2, "<Control><Shift>v");
+        let trig_ptt = to_wayland_trigger(&specs.3, "F9");
 
         let shortcuts = [
             NewShortcut::new("toggle-mute", "Toggle Microphone Mute")
                 .preferred_trigger(trig_mute.as_str()),
             NewShortcut::new("toggle-denoise", "Toggle Noise Suppression")
                 .preferred_trigger(trig_denoise.as_str()),
+            NewShortcut::new("toggle-voice-changer", "Toggle Voice Changer")
+                .preferred_trigger(trig_vc.as_str()),
             NewShortcut::new("push-to-talk", "Push-to-Talk / Push-to-Mute")
                 .preferred_trigger(trig_ptt.as_str()),
         ];
@@ -579,10 +780,15 @@ fn run_wayland_portal_hotkeys(
             .map_err(|e| format!("bind shortcuts: {e}"))?
             .response()
             .map_err(|e| format!("bind response: {e}"))?;
+        if cancel.is_cancelled() {
+            return Ok(());
+        }
 
         logger::info(
             "HOTKEY",
-            format!("Wayland GlobalShortcuts portal active ({trig_mute} / {trig_denoise} / {trig_ptt})"),
+            format!(
+                "Wayland GlobalShortcuts portal active ({trig_mute} / {trig_denoise} / {trig_vc} / {trig_ptt})"
+            ),
         );
 
         let activated = proxy
@@ -599,12 +805,33 @@ fn run_wayland_portal_hotkeys(
             Deact(String),
         }
 
+        enum LoopStep {
+            Event(Option<PortalEv>),
+            Cancelled,
+        }
+
         let act_stream = activated.map(|e| PortalEv::Act(e.shortcut_id().to_string()));
         let deact_stream = deactivated.map(|e| PortalEv::Deact(e.shortcut_id().to_string()));
         let merged = futures_lite::stream::or(act_stream, deact_stream);
         futures_lite::pin!(merged);
 
-        while let Some(ev) = merged.next().await {
+        loop {
+            if cancel.is_cancelled() {
+                break;
+            }
+            let wait_cancel = WaitCancel(Arc::clone(&cancel));
+            let step = futures_lite::future::or(
+                async { LoopStep::Event(merged.next().await) },
+                async {
+                    wait_cancel.await;
+                    LoopStep::Cancelled
+                },
+            )
+            .await;
+            let ev = match step {
+                LoopStep::Event(Some(ev)) => ev,
+                LoopStep::Event(None) | LoopStep::Cancelled => break,
+            };
             if !enabled.load(Ordering::Relaxed) {
                 continue;
             }
@@ -616,6 +843,10 @@ fn run_wayland_portal_hotkeys(
                     }
                     "toggle-denoise" => {
                         let _ = tx.send(HotkeyAction::ToggleDenoise);
+                        wake.wake_from_bg();
+                    }
+                    "toggle-voice-changer" => {
+                        let _ = tx.send(HotkeyAction::ToggleVoiceChanger);
                         wake.wake_from_bg();
                     }
                     "push-to-talk" => {
@@ -683,5 +914,51 @@ mod tests {
         assert_eq!(parse_ptt_vk("V"), b'V' as i32);
         assert_eq!(parse_ptt_vk("F9"), 0x78);
         assert_eq!(parse_ptt_vk("CapsLock"), 0x14);
+    }
+
+    #[test]
+    fn maps_wayland_xkb_triggers_with_correct_case() {
+        assert_eq!(to_wayland_trigger("F9", "F9"), "F9");
+        assert_eq!(to_wayland_trigger("f12", "F9"), "F12");
+        assert_eq!(
+            to_wayland_trigger("Ctrl+Shift+M", "<Control><Shift>m"),
+            "<Control><Shift>m"
+        );
+        assert_eq!(
+            to_wayland_trigger("Ctrl+Shift+V", "<Control><Shift>v"),
+            "<Control><Shift>v"
+        );
+        assert_eq!(
+            to_wayland_trigger("Alt+PageUp", "F9"),
+            "<Alt>Page_Up"
+        );
+        assert_eq!(to_wayland_trigger("PgDn", "F9"), "Page_Down");
+        assert_eq!(to_wayland_trigger("CapsLock", "F9"), "Caps_Lock");
+        assert_eq!(to_wayland_trigger("Backquote", "F9"), "grave");
+        assert_eq!(to_wayland_trigger("~", "F9"), "grave");
+        assert_eq!(to_wayland_trigger("Numpad5", "F9"), "KP_5");
+        assert_eq!(to_wayland_trigger("num0", "F9"), "KP_0");
+        assert_eq!(to_wayland_trigger("Super+Tab", "F9"), "<Super>Tab");
+        assert_eq!(to_wayland_trigger("Ctrl+Alt+Space", "F9"), "<Control><Alt>space");
+        assert_eq!(to_wayland_trigger("Insert", "F9"), "Insert");
+        assert_eq!(to_wayland_trigger("Del", "F9"), "Delete");
+        assert_eq!(to_wayland_trigger("Home", "F9"), "Home");
+        assert_eq!(to_wayland_trigger("End", "F9"), "End");
+        assert_eq!(to_wayland_trigger("-", "F9"), "minus");
+        assert_eq!(to_wayland_trigger("=", "F9"), "equal");
+        assert_eq!(to_wayland_trigger("Pause", "F9"), "Pause");
+        assert_eq!(to_wayland_trigger("ScrollLock", "F9"), "Scroll_Lock");
+        assert_eq!(to_wayland_trigger("Ctrl+5", "F9"), "<Control>5");
+        assert_eq!(to_wayland_trigger("", "<Control><Shift>v"), "<Control><Shift>v");
+        assert_eq!(to_wayland_trigger("Ctrl+Shift+", "<Control><Shift>v"), "<Control><Shift>v");
+    }
+
+    #[test]
+    fn voice_changer_hotkey_action_and_parsing() {
+        let vc_hk = parse_hotkey("Ctrl+Shift+V").expect("Ctrl+Shift+V must parse");
+        let mute_hk = parse_hotkey("Ctrl+Shift+M").expect("Ctrl+Shift+M must parse");
+        assert_ne!(vc_hk.id(), mute_hk.id());
+        assert_ne!(HotkeyAction::ToggleVoiceChanger, HotkeyAction::ToggleMute);
+        assert_ne!(HotkeyAction::ToggleVoiceChanger, HotkeyAction::ToggleDenoise);
     }
 }

@@ -329,7 +329,8 @@ fn http_resolve_redirect(url: &str) -> Result<String, String> {
         }
         let esc_url = url.replace('\'', "''");
         let ps_script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
              (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}'}}).BaseResponse.ResponseUri.AbsoluteUri"
         );
         let mut ps = Command::new("powershell.exe");
@@ -508,7 +509,8 @@ fn http_get_text(url: &str) -> Result<String, String> {
         // Fallback to PowerShell if curl.exe is unavailable
         let esc_url = url.replace('\'', "''");
         let ps_script = format!(
-            "[Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
+            "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; \
+             [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12; \
              (Invoke-WebRequest -UseBasicParsing -TimeoutSec 15 -Uri '{esc_url}' -Headers @{{'User-Agent'='{ua}';'Accept'='application/vnd.github+json'}}).Content"
         );
         let mut ps = Command::new("powershell.exe");
@@ -672,6 +674,30 @@ fn http_download_file(url: &str, dest: &Path) -> Result<(), String> {
     }
 }
 
+fn sanitize_asset_name(asset_name: Option<&str>) -> &str {
+    asset_name
+        .and_then(|name| {
+            let after_slashes = name.rsplit(['/', '\\']).next().unwrap_or("");
+            Path::new(after_slashes)
+                .file_name()
+                .and_then(|s| s.to_str())
+        })
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .unwrap_or("clearwave_update.bin")
+}
+
+fn relaunch_flags() -> Vec<&'static str> {
+    let mut flags = Vec::new();
+    for arg in std::env::args().skip(1) {
+        match arg.as_str() {
+            "--portable" if !flags.contains(&"--portable") => flags.push("--portable"),
+            "--tray" if !flags.contains(&"--tray") => flags.push("--tray"),
+            _ => {}
+        }
+    }
+    flags
+}
+
 fn download_verify_and_stage(
     url: &str,
     asset_name: Option<&str>,
@@ -681,7 +707,7 @@ fn download_verify_and_stage(
     let _ = std::fs::remove_dir_all(&tmp_dir);
     std::fs::create_dir_all(&tmp_dir).map_err(|e| format!("Failed to create temp dir: {e}"))?;
 
-    let dl_name = asset_name.unwrap_or("clearwave_update.bin");
+    let dl_name = sanitize_asset_name(asset_name);
     let dl_path = tmp_dir.join(dl_name);
     http_download_file(url, &dl_path)?;
 
@@ -774,8 +800,14 @@ fn download_verify_and_stage(
         let _ = std::fs::remove_dir_all(&tmp_dir);
 
         // Relaunch after the current instance releases its SingleInstance lock
-        let _ = Command::new("sh")
-            .args(["-c", "sleep 0.7; exec \"$1\"", "_", &target_exe.to_string_lossy()])
+        let flags = relaunch_flags();
+        let mut sh = Command::new("sh");
+        sh.args(["-c", "sleep 0.7; exec \"$@\"", "_"])
+            .arg(&target_exe);
+        for flag in &flags {
+            sh.arg(flag);
+        }
+        let _ = sh
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -798,14 +830,33 @@ fn download_verify_and_stage(
             .map_err(|e| format!("Failed to stage updated executable: {e}"))?;
 
         let pid = std::process::id();
+        let flags = relaunch_flags();
+        let arg_list = if flags.is_empty() {
+            String::new()
+        } else {
+            let quoted = flags
+                .iter()
+                .map(|f| format!("'{f}'"))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!(" -ArgumentList @({quoted})")
+        };
         let esc = |p: &Path| p.to_string_lossy().replace('\'', "''");
         let ps_script = format!(
-            "Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
+            "$ErrorActionPreference = 'Stop'; \
+             Wait-Process -Id {pid} -Timeout 15 -ErrorAction SilentlyContinue; \
              Start-Sleep -Milliseconds 350; \
-             Remove-Item -LiteralPath '{old}' -Force -ErrorAction SilentlyContinue; \
-             Move-Item -LiteralPath '{cur}' -Destination '{old}' -Force; \
-             Move-Item -LiteralPath '{new}' -Destination '{cur}' -Force; \
-             Start-Process -FilePath '{cur}' -WorkingDirectory '{dir}'; \
+             try {{ \
+                 Remove-Item -LiteralPath '{old}' -Force -ErrorAction SilentlyContinue; \
+                 Move-Item -LiteralPath '{cur}' -Destination '{old}' -Force; \
+                 Move-Item -LiteralPath '{new}' -Destination '{cur}' -Force; \
+                 Start-Process -FilePath '{cur}'{arg_list} -WorkingDirectory '{dir}'; \
+             }} catch {{ \
+                 if (Test-Path -LiteralPath '{old}') {{ \
+                     Move-Item -LiteralPath '{old}' -Destination '{cur}' -Force -ErrorAction SilentlyContinue; \
+                 }} \
+                 exit 1; \
+             }}; \
              Start-Sleep -Seconds 1; \
              Remove-Item -LiteralPath '{old}' -Force -ErrorAction SilentlyContinue; \
              Remove-Item -LiteralPath '{tmp}' -Recurse -Force -ErrorAction SilentlyContinue",
@@ -814,6 +865,7 @@ fn download_verify_and_stage(
             new = esc(&staged_new),
             dir = esc(parent),
             tmp = esc(&tmp_dir),
+            arg_list = arg_list,
         );
 
         let mut helper = Command::new("powershell.exe");
@@ -867,5 +919,21 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn sanitizes_downloaded_asset_name() {
+        assert_eq!(sanitize_asset_name(Some("clearwave.exe")), "clearwave.exe");
+        assert_eq!(
+            sanitize_asset_name(Some("../evil/clearwave.exe")),
+            "clearwave.exe"
+        );
+        assert_eq!(
+            sanitize_asset_name(Some(r"..\..\clearwave.exe")),
+            "clearwave.exe"
+        );
+        assert_eq!(sanitize_asset_name(Some("..")), "clearwave_update.bin");
+        assert_eq!(sanitize_asset_name(Some("")), "clearwave_update.bin");
+        assert_eq!(sanitize_asset_name(None), "clearwave_update.bin");
     }
 }

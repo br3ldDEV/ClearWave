@@ -15,6 +15,22 @@ $UninstallRegPath = "HKCU:\Software\Microsoft\Windows\CurrentVersion\Uninstall\C
 
 function Write-Info($msg) { Write-Host "[ClearWave] $msg" -ForegroundColor Cyan }
 function Write-Warn($msg) { Write-Host "[ClearWave] $msg" -ForegroundColor Yellow }
+function Get-CargoVersion($CargoTomlPath) {
+    if ($CargoTomlPath -and (Test-Path $CargoTomlPath)) {
+        $inPackage = $false
+        foreach ($line in (Get-Content -Path $CargoTomlPath -ErrorAction SilentlyContinue)) {
+            $trimmed = $line.Trim()
+            if ($trimmed -match '^\[(.+)\]$') {
+                $inPackage = ($Matches[1] -eq 'package')
+                continue
+            }
+            if ($inPackage -and $trimmed -match '^version\s*=\s*"([^"]+)"') {
+                return $Matches[1]
+            }
+        }
+    }
+    return $null
+}
 
 if ($Uninstall) {
     Write-Info "Удаление ClearWave..."
@@ -39,12 +55,14 @@ if ($PSScriptRoot) {
 }
 
 $Installed = $false
-$InstalledVersion = "1.1.1"
+$InstalledVersion = "1.4.0"
 
 # 1. Use local release binary if running from source tree
 if (-not $FromSource -and $LocalExe) {
     Write-Info "Копирование локальной сборки $LocalExe..."
     Copy-Item -Path $LocalExe -Destination $ExePath -Force
+    $LocalCargoVer = Get-CargoVersion (Join-Path (Split-Path -Parent $PSScriptRoot) "Cargo.toml")
+    if ($LocalCargoVer) { $InstalledVersion = $LocalCargoVer }
     $Installed = $true
 }
 
@@ -87,6 +105,9 @@ if (-not $Installed) {
         git clone --depth 1 "https://github.com/$Repo.git" $TmpClone
         $TmpClone
     }
+
+    $SrcCargoVer = Get-CargoVersion (Join-Path $SrcDir "Cargo.toml")
+    if ($SrcCargoVer) { $InstalledVersion = $SrcCargoVer }
 
     Write-Info "Сборка ClearWave (release)..."
     Push-Location $SrcDir

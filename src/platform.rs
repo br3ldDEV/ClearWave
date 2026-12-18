@@ -160,7 +160,12 @@ pub fn desktop_dir() -> PathBuf {
 pub fn load_system_ui_font() -> Option<Vec<u8>> {
     #[cfg(windows)]
     {
-        std::fs::read(r"C:\Windows\Fonts\segoeui.ttf").ok()
+        let win_dir = std::env::var("WINDIR")
+            .ok()
+            .filter(|s| !s.is_empty())
+            .or_else(|| std::env::var("SystemRoot").ok().filter(|s| !s.is_empty()))
+            .unwrap_or_else(|| r"C:\Windows".to_string());
+        std::fs::read(PathBuf::from(win_dir).join("Fonts").join("segoeui.ttf")).ok()
     }
     #[cfg(target_os = "linux")]
     {
@@ -726,6 +731,53 @@ impl WindowWake {
         #[cfg(not(windows))]
         {
             self.ctx.request_repaint();
+        }
+    }
+
+    /// Applies Windows 11 DWM rounded corners and custom border color (no-op on Windows 10 and non-Windows).
+    pub fn set_dwm_style(&self, rounded: bool, border_rgb: Option<[u8; 3]>) {
+        #[cfg(windows)]
+        {
+            use windows_sys::Win32::Foundation::HWND;
+            use windows_sys::Win32::Graphics::Dwm::DwmSetWindowAttribute;
+
+            if self.inner.hwnd == 0 {
+                return;
+            }
+            const DWMWA_WINDOW_CORNER_PREFERENCE: u32 = 33;
+            const DWMWA_BORDER_COLOR: u32 = 34;
+            const DWMWCP_DONOTROUND: u32 = 1;
+            const DWMWCP_ROUND: u32 = 2;
+            const DWMWA_COLOR_DEFAULT: u32 = 0xFFFF_FFFF;
+
+            let hwnd = self.inner.hwnd as HWND;
+            let corner_pref: u32 = if rounded {
+                DWMWCP_ROUND
+            } else {
+                DWMWCP_DONOTROUND
+            };
+            let border_color: u32 = match border_rgb {
+                Some([r, g, b]) => (r as u32) | ((g as u32) << 8) | ((b as u32) << 16),
+                None => DWMWA_COLOR_DEFAULT,
+            };
+            unsafe {
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_WINDOW_CORNER_PREFERENCE,
+                    (&corner_pref as *const u32).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+                let _ = DwmSetWindowAttribute(
+                    hwnd,
+                    DWMWA_BORDER_COLOR,
+                    (&border_color as *const u32).cast::<std::ffi::c_void>(),
+                    std::mem::size_of::<u32>() as u32,
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (rounded, border_rgb);
         }
     }
 

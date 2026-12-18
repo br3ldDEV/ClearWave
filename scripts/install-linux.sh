@@ -59,8 +59,20 @@ install_desktop_files() {
     install -m 755 "${bin_src}" "${BIN_DIR}/clearwave.new"
     mv -f "${BIN_DIR}/clearwave.new" "${BIN_DIR}/clearwave"
     install -m 644 "${icon_src}" "${ICON_DIR}/clearwave.png"
-    sed "s|^Exec=clearwave$|Exec=${BIN_DIR}/clearwave|" "${desktop_src}" \
-        > "${APPS_DIR}/${APP_ID}.desktop"
+    local escaped_bin="${BIN_DIR}/clearwave"
+    escaped_bin="${escaped_bin//\\/\\\\}"
+    escaped_bin="${escaped_bin//\"/\\\"}"
+    escaped_bin="${escaped_bin//\$/\\\$}"
+    escaped_bin="${escaped_bin//\`/\\\`}"
+    {
+        while IFS= read -r line || [[ -n "${line}" ]]; do
+            if [[ "${line}" == "Exec=clearwave" ]]; then
+                printf 'Exec="%s"\n' "${escaped_bin}"
+            else
+                printf '%s\n' "${line}"
+            fi
+        done < "${desktop_src}"
+    } > "${APPS_DIR}/${APP_ID}.desktop"
     chmod 644 "${APPS_DIR}/${APP_ID}.desktop"
 
     command -v update-desktop-database >/dev/null 2>&1 && update-desktop-database "${APPS_DIR}" || true

@@ -4,7 +4,7 @@
 
 # ClearWave
 
-### Ultra-low-latency AI microphone noise suppression in pure Rust
+### Ultra-low-latency AI microphone noise suppression & Voice Changer in pure Rust
 
 **DeepFilterNet3 (AI) + RNNoise (AI) + Spectral • ~20 ms latency • Windows 10/11 & Linux**
 
@@ -36,11 +36,11 @@
 
 - **Single self-contained native Rust binary** — DeepFilterNet3, RNNoise, and the spectral engine are embedded directly into the executable, with no external DLLs or runtime dependencies.
 - **Ultra-low latency (~20–30 ms) & zero echo** — lock-free ring buffers (`ringbuf`), 10 ms frames at 48 kHz, **Latency-Aligned Dry/Wet** (exact sample delay compensation per engine), WASAPI low-latency buffers, and **Ultra-Low Latency** mode.
-- **Full studio Voice FX chain** — 3-band **Voice EQ** (*Flat / Podcast / Radio / Crisp / Warm*), split-band **De-esser**, **Room Dereverb**, speaker **AEC** (via WASAPI / PipeWire loopback), manual input channel selection (`Auto / Left / Right / Mono`), and 180° phase invert.
+- **Full studio Voice FX & real-time Voice Changer** — 3-band **Voice EQ** (*Flat / Podcast / Radio / Crisp / Warm*), split-band **De-esser**, **Room Dereverb**, speaker **AEC** (via WASAPI / PipeWire loopback), built-in pure-Rust **Voice Changer** (Pitch, Formant Shift, Dry/Wet + 6 presets: *Deep / High / Robot / Radio / Cave / Anonymous*), manual input channel selection (`Auto / Left / Right / Mono`), and 180° phase invert.
 - **Reliability & protection** — **Feedback Loop Guard** (detects virtual cable loops & acoustic howling with auto-mute) and automatic **USB Hot-Plug** reconnection.
 - **Smart controls & automation** — customizable global hotkeys, **Push-to-Talk (PTT)** / **Push-to-Mute** (including `Mouse4`/`Mouse5` on Windows), custom presets with **JSON export/import**, **Auto-Profiles by running application**, and an interactive 4-step **Setup Wizard** with 3-second room noise calibration.
 - **Automatic virtual microphone on Linux** — ClearWave automatically creates a **`ClearWave Virtual Mic`** input device in PipeWire / PulseAudio on startup and cleanly removes it on exit. No third-party drivers required.
-- **Customizable Discord-style UI** — 6 color themes (including Midnight OLED, Nord, Catppuccin, Cyberpunk, and Light), custom RGB accent colors, 3 live visualizers (Bars / Waveform / VU Meter), **live NR / AGC / De-esser / AEC / Limiter telemetry**, UI scaling (85–130%), corner styles, compact mode, animated mascot, and on-the-fly **RU / EN** language switching.
+- **Customizable Discord-style UI & frameless titlebar** — unified custom titlebar with **Pin (Always on Top)**, clickable mascot mute, Win11 DWM rounded corners & status border glow, 6 color themes (including Midnight OLED, Nord, Catppuccin, Cyberpunk, and Light), custom RGB accent colors, 3 live visualizers (Bars / Waveform / VU Meter), **live NR / AGC / De-esser / AEC / VC / Limiter telemetry**, UI scaling (85–130%), corner styles, compact mode, and on-the-fly **RU / EN** language switching.
 - **Instant sound check** — one-click headphone monitoring (**Mic Test**) + **8-second Before / After recording test** that saves WAV files to the Desktop with built-in playback.
 - **Built-in auto-updater** — automatic GitHub Releases update notifications with release notes and safe one-click download, `--selftest` verification, and atomic self-update on Windows & Linux.
 - **Background operation** — dynamic system tray icon (green — active, yellow — bypass, red — muted), optional minimize-to-tray on close (exits cleanly by default), single-instance window wakeup, subtle Mute / Unmute chime in headphones, and launch minimized to tray on startup.
@@ -79,7 +79,8 @@ flowchart LR
     AEC --> HPF["Butterworth HPF<br/>60–150 Hz"]
     HPF --> DN["AI / Spectral<br/>Aligned Dry/Wet"]
     DN --> DEREV["Dereverb"]
-    DEREV --> EQ["3-Band EQ<br/>+ De-Esser"]
+    DEREV --> VC["🎭 Voice Changer<br/>Pitch / Formant / FX"]
+    VC --> EQ["3-Band EQ<br/>+ De-Esser"]
     EQ --> COMP["Compressor / AGC"]
     COMP --> GATE["Noise Gate / PTT<br/>+ Peak Limiter"]
     GATE --> VMIC["🔊 Virtual Mic<br/>Discord / OBS"]
@@ -188,6 +189,8 @@ Output binary: `target\release\clearwave.exe`.
 | :--- | :--- |
 | `Ctrl + Shift + M` | Toggle microphone Mute (with an audible chime in headphones) |
 | `Ctrl + Shift + N` | Toggle noise suppression (Bypass) |
+| `Ctrl + Shift + V` | Toggle real-time Voice Changer |
+| `F9` / `Mouse4` / `Mouse5` | Push-to-Talk (PTT) / Push-to-Mute (customizable) |
 
 ### Command-Line Flags
 | Flag | Description |
@@ -209,10 +212,10 @@ Output binary: `target\release\clearwave.exe`.
 ClearWave/
 ├── src/
 │   ├── main.rs          # Entry point, CLI flags, single-instance guard, window lifecycle
-│   ├── app.rs           # Customizable GUI (egui), visualizers, presets, update & diagnostics UI
+│   ├── app.rs           # Customizable GUI (egui), custom titlebar, visualizers, Voice Changer, presets, logs
 │   ├── theme.rs         # Color themes, accent swatches/RGB, visualizer & corner styles, UI scale
 │   ├── updater.rs       # GitHub Releases update checker, verifier (--selftest), atomic self-updater
-│   ├── dsp.rs           # DeepFilterNet3, RNNoise, Spectral FFT, HPF, AGC, ChimeSynth
+│   ├── dsp.rs           # DeepFilterNet3, RNNoise, Spectral FFT, VoiceChanger, AEC, Dereverb, EQ, De-Esser, AGC
 │   ├── audio.rs         # Lock-free DSP thread, Before/After recording, WASAPI/cpal backend
 │   ├── audio_linux.rs   # Native PipeWire/PulseAudio backend and virtual microphone
 │   ├── tray.rs          # System tray: ksni + D-Bus watcher detection (Linux) / tray-icon (Windows)

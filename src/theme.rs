@@ -201,6 +201,7 @@ pub struct UiCustomization {
     pub compact_mode: bool,
     pub show_mascot: bool,
     pub show_presets: bool,
+    pub custom_titlebar: bool,
 }
 
 impl Default for UiCustomization {
@@ -215,6 +216,7 @@ impl Default for UiCustomization {
             compact_mode: false,
             show_mascot: true,
             show_presets: true,
+            custom_titlebar: true,
         }
     }
 }

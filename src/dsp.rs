@@ -1,4 +1,4 @@
-use crate::config::{DenoiserKind, InputChannelMode};
+use crate::config::{DenoiserKind, InputChannelMode, VoiceChangerPreset};
 #[cfg(feature = "deepfilter")]
 use deep_filter_rt::tract::DfTract;
 #[cfg(feature = "deepfilter")]
@@ -453,6 +453,24 @@ impl Biquad {
         self.set_coeffs(b0, b1, b2, a0, a1, a2);
     }
 
+    fn set_low_pass(&mut self, freq_hz: f64, q: f64) {
+        let w0 = 2.0 * std::f64::consts::PI * freq_hz / (SR as f64);
+        let cos_w0 = w0.cos();
+        let alpha = w0.sin() / (2.0 * q);
+        let b0 = (1.0 - cos_w0) * 0.5;
+        let b1 = 1.0 - cos_w0;
+        let b2 = (1.0 - cos_w0) * 0.5;
+        let a0 = 1.0 + alpha;
+        let a1 = -2.0 * cos_w0;
+        let a2 = 1.0 - alpha;
+        self.set_coeffs(b0, b1, b2, a0, a1, a2);
+    }
+
+    fn reset_state(&mut self) {
+        self.z1 = 0.0;
+        self.z2 = 0.0;
+    }
+
     #[inline]
     fn tick(&mut self, x: f32) -> f32 {
         let x64 = if x.is_finite() { x as f64 } else { 0.0 };
@@ -652,16 +670,19 @@ impl DeEsser {
             }
 
             // Update dynamic high-shelf every 32 samples (~0.67 ms) for click-free tracking
-            if (idx & 31) == 0 && (self.cut_db - self.last_shelf_db).abs() > 0.12 {
-                self.last_shelf_db = self.cut_db;
+            if (idx & 31) == 0 {
                 if self.cut_db < 0.08 {
-                    self.shelf = Biquad::identity();
-                } else {
+                    if self.last_shelf_db >= 0.08 {
+                        self.shelf = Biquad::identity();
+                        self.last_shelf_db = 0.0;
+                    }
+                } else if (self.cut_db - self.last_shelf_db).abs() > 0.12 {
+                    self.last_shelf_db = self.cut_db;
                     self.shelf.set_high_shelf(4600.0, -(self.cut_db as f64));
                 }
             }
 
-            *s = if self.last_shelf_db > 0.08 {
+            *s = if self.last_shelf_db >= 0.08 {
                 self.shelf.tick(x)
             } else {
                 x
@@ -842,9 +863,9 @@ impl SpectralDenoiser {
         // 3-bin frequency smoothing suppresses isolated chirping ("musical noise") bins
         if self.initialized {
             for i in 0..n2 {
-                let g_prev = self.raw_gain[i.saturating_sub(1)];
+                let g_prev = self.raw_gain[(i + n2 - 1) % n2];
                 let g_cur = self.raw_gain[i];
-                let g_next = self.raw_gain[(i + 1).min(n2 - 1)];
+                let g_next = self.raw_gain[(i + 1) % n2];
                 let g_smooth = 0.20 * g_prev + 0.60 * g_cur + 0.20 * g_next;
                 // Asymmetric temporal smoothing: fast speech attack, smooth noise decay
                 let alpha = if g_smooth > self.gain[i] { 0.65 } else { 0.28 };
@@ -962,9 +983,9 @@ impl SpectralDereverb {
 
         // 3-bin smoothing + fast speech attack / smooth tail decay
         for i in 0..n2 {
-            let g_prev = self.raw_gain[i.saturating_sub(1)];
+            let g_prev = self.raw_gain[(i + n2 - 1) % n2];
             let g_cur = self.raw_gain[i];
-            let g_next = self.raw_gain[(i + 1).min(n2 - 1)];
+            let g_next = self.raw_gain[(i + 1) % n2];
             let g_sm = 0.20 * g_prev + 0.60 * g_cur + 0.20 * g_next;
             let alpha = if g_sm > self.gain[i] { 0.75 } else { 0.32 };
             self.gain[i] += alpha * (g_sm - self.gain[i]);
@@ -1381,6 +1402,455 @@ impl Denoiser {
     }
 }
 
+/// Real-Time Voice Changer (v1.4.0): ultra-low-latency, zero-allocation granular pitch shifter,
+/// 3-band formant filter bank, and preset character FX (Deep, High, Robot, Radio, Cave, Anonymous, Custom).
+pub struct VoiceChanger {
+    active: bool,
+    last_preset: VoiceChangerPreset,
+    smooth_mix: f32,
+    smooth_pitch: f32,
+    smooth_formant: f32,
+    last_formant_coeff: f32,
+
+    // Dual-grain Hann-windowed circular pitch shifter (~26.7 ms window)
+    pitch_buf: Vec<f32>,
+    pitch_write: usize,
+    pitch_phasor: f32,
+
+    // 3-band formant-shaping biquad bank
+    formant_lo: Biquad,
+    formant_mid: Biquad,
+    formant_hi: Biquad,
+
+    // Preset character FX filters & delay lines
+    deep_shelf: Biquad,
+    high_lo_cut: Biquad,
+    high_hi_shelf: Biquad,
+
+    robot_phase: f32,
+    robot_comb: Vec<f32>,
+    robot_pos: usize,
+    robot_lp: f32,
+
+    radio_hpf: Biquad,
+    radio_lpf: Biquad,
+    radio_env: f32,
+    radio_rng: u32,
+
+    cave_combs: [Vec<f32>; 3],
+    cave_pos: [usize; 3],
+    cave_lp: [f32; 3],
+    cave_ap: Vec<f32>,
+    cave_ap_pos: usize,
+
+    anon_chorus: Vec<f32>,
+    anon_write: usize,
+    anon_lfo: f32,
+    anon_scoop: Biquad,
+}
+
+const VC_PITCH_BUF_LEN: usize = 4096;
+const VC_PITCH_BUF_MASK: usize = VC_PITCH_BUF_LEN - 1;
+const VC_PITCH_WIN: usize = 1280; // ~26.7 ms at 48 kHz
+const VC_ROBOT_COMB_LEN: usize = 240; // 5.0 ms at 48 kHz
+const VC_CAVE_COMB_LENS: [usize; 3] = [1392, 1968, 2736]; // ~29 ms, ~41 ms, ~57 ms
+const VC_CAVE_AP_LEN: usize = 360; // 7.5 ms allpass diffuser
+const VC_CHORUS_BUF_LEN: usize = 2048;
+const VC_CHORUS_BUF_MASK: usize = VC_CHORUS_BUF_LEN - 1;
+
+impl VoiceChanger {
+    pub fn new() -> Self {
+        let mut deep_shelf = Biquad::identity();
+        deep_shelf.set_low_shelf(130.0, 3.5);
+
+        let mut high_lo_cut = Biquad::identity();
+        high_lo_cut.set_low_shelf(200.0, -2.5);
+        let mut high_hi_shelf = Biquad::identity();
+        high_hi_shelf.set_high_shelf(3600.0, 3.0);
+
+        let mut radio_hpf = Biquad::identity();
+        radio_hpf.set_high_pass(340.0, std::f64::consts::FRAC_1_SQRT_2);
+        let mut radio_lpf = Biquad::identity();
+        radio_lpf.set_low_pass(3200.0, std::f64::consts::FRAC_1_SQRT_2);
+
+        let mut anon_scoop = Biquad::identity();
+        anon_scoop.set_peaking(1100.0, 1.1, -4.5);
+
+        Self {
+            active: false,
+            last_preset: VoiceChangerPreset::Deep,
+            smooth_mix: 0.0,
+            smooth_pitch: 0.0,
+            smooth_formant: 0.0,
+            last_formant_coeff: 0.0,
+            pitch_buf: vec![0.0; VC_PITCH_BUF_LEN],
+            pitch_write: 0,
+            pitch_phasor: 0.0,
+            formant_lo: Biquad::identity(),
+            formant_mid: Biquad::identity(),
+            formant_hi: Biquad::identity(),
+            deep_shelf,
+            high_lo_cut,
+            high_hi_shelf,
+            robot_phase: 0.0,
+            robot_comb: vec![0.0; VC_ROBOT_COMB_LEN],
+            robot_pos: 0,
+            robot_lp: 0.0,
+            radio_hpf,
+            radio_lpf,
+            radio_env: 0.0,
+            radio_rng: 0x1234_5678,
+            cave_combs: [
+                vec![0.0; VC_CAVE_COMB_LENS[0]],
+                vec![0.0; VC_CAVE_COMB_LENS[1]],
+                vec![0.0; VC_CAVE_COMB_LENS[2]],
+            ],
+            cave_pos: [0; 3],
+            cave_lp: [0.0; 3],
+            cave_ap: vec![0.0; VC_CAVE_AP_LEN],
+            cave_ap_pos: 0,
+            anon_chorus: vec![0.0; VC_CHORUS_BUF_LEN],
+            anon_write: 0,
+            anon_lfo: 0.0,
+            anon_scoop,
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.active = false;
+        self.smooth_mix = 0.0;
+        self.smooth_pitch = 0.0;
+        self.smooth_formant = 0.0;
+        self.last_formant_coeff = 0.0;
+        self.pitch_buf.fill(0.0);
+        self.pitch_write = 0;
+        self.pitch_phasor = 0.0;
+        self.formant_lo = Biquad::identity();
+        self.formant_mid = Biquad::identity();
+        self.formant_hi = Biquad::identity();
+        self.deep_shelf.reset_state();
+        self.high_lo_cut.reset_state();
+        self.high_hi_shelf.reset_state();
+        self.robot_phase = 0.0;
+        self.robot_comb.fill(0.0);
+        self.robot_pos = 0;
+        self.robot_lp = 0.0;
+        self.radio_hpf.reset_state();
+        self.radio_lpf.reset_state();
+        self.radio_env = 0.0;
+        for c in &mut self.cave_combs {
+            c.fill(0.0);
+        }
+        self.cave_pos = [0; 3];
+        self.cave_lp = [0.0; 3];
+        self.cave_ap.fill(0.0);
+        self.cave_ap_pos = 0;
+        self.anon_chorus.fill(0.0);
+        self.anon_write = 0;
+        self.anon_lfo = 0.0;
+        self.anon_scoop.reset_state();
+    }
+
+    #[inline]
+    fn read_pitch_hermite(&self, delay: f32) -> f32 {
+        let d_floor = delay.floor() as usize;
+        let t = delay - d_floor as f32;
+        let base = self.pitch_write + VC_PITCH_BUF_LEN - d_floor;
+        let xm1 = self.pitch_buf[(base + 1) & VC_PITCH_BUF_MASK];
+        let x0 = self.pitch_buf[base & VC_PITCH_BUF_MASK];
+        let x1 = self.pitch_buf[(base - 1) & VC_PITCH_BUF_MASK];
+        let x2 = self.pitch_buf[(base - 2) & VC_PITCH_BUF_MASK];
+        let c0 = x0;
+        let c1 = 0.5 * (x1 - xm1);
+        let c2 = xm1 - 2.5 * x0 + 2.0 * x1 - 0.5 * x2;
+        let c3 = 0.5 * (x2 - xm1) + 1.5 * (x0 - x1);
+        ((c3 * t + c2) * t + c1) * t + c0
+    }
+
+    fn update_formant_filters(&mut self, formant: f32) {
+        let fs = formant.clamp(-1.0, 1.0);
+        if fs.abs() < 0.01 {
+            if self.last_formant_coeff.abs() >= 0.01 {
+                self.formant_lo = Biquad::identity();
+                self.formant_mid = Biquad::identity();
+                self.formant_hi = Biquad::identity();
+                self.last_formant_coeff = 0.0;
+            }
+            return;
+        }
+        if (fs - self.last_formant_coeff).abs() < 0.008 {
+            return;
+        }
+        self.last_formant_coeff = fs;
+        let fs64 = fs as f64;
+        // Band 1: lower vocal tract / chest resonance shelf
+        let f1 = 280.0 * 2.0_f64.powf(0.35 * fs64);
+        self.formant_lo.set_low_shelf(f1, -6.5 * fs64);
+        // Band 2: shifted F2 mouth resonance peak
+        let f2 = 1400.0 * 2.0_f64.powf(0.65 * fs64);
+        self.formant_mid.set_peaking(f2, 1.4, 4.5 * fs64.abs());
+        // Band 3: upper vocal tract / presence brightness tilt
+        let f3 = 3200.0 * 2.0_f64.powf(0.35 * fs64);
+        self.formant_hi.set_high_shelf(f3, 7.0 * fs64);
+    }
+
+    fn reset_preset_fx_state(&mut self) {
+        self.deep_shelf.reset_state();
+        self.high_lo_cut.reset_state();
+        self.high_hi_shelf.reset_state();
+        self.robot_comb.fill(0.0);
+        self.robot_pos = 0;
+        self.robot_lp = 0.0;
+        self.radio_hpf.reset_state();
+        self.radio_lpf.reset_state();
+        self.radio_env = 0.0;
+        for c in &mut self.cave_combs {
+            c.fill(0.0);
+        }
+        self.cave_pos = [0; 3];
+        self.cave_lp = [0.0; 3];
+        self.cave_ap.fill(0.0);
+        self.cave_ap_pos = 0;
+        self.anon_chorus.fill(0.0);
+        self.anon_write = 0;
+        self.anon_scoop.reset_state();
+    }
+
+    pub fn process_in_place(
+        &mut self,
+        buf: &mut [f32; FRAME],
+        preset: VoiceChangerPreset,
+        pitch_semitones: f32,
+        formant_shift: f32,
+        mix: f32,
+    ) {
+        let target_mix = if mix.is_finite() {
+            mix.clamp(0.0, 1.0)
+        } else {
+            0.0
+        };
+        let target_pitch = if pitch_semitones.is_finite() {
+            pitch_semitones.clamp(-12.0, 12.0)
+        } else {
+            0.0
+        };
+        let target_formant = if formant_shift.is_finite() {
+            formant_shift.clamp(-1.0, 1.0)
+        } else {
+            0.0
+        };
+
+        // Fast zero-CPU transparent bypass when inactive and mix is effectively 0
+        if target_mix < 0.005 && self.smooth_mix < 0.005 {
+            if self.active {
+                self.reset();
+            }
+            return;
+        }
+
+        let entering = !self.active;
+        if entering {
+            self.active = true;
+            self.last_preset = preset;
+            self.smooth_pitch = target_pitch;
+            self.smooth_formant = target_formant;
+            self.update_formant_filters(target_formant);
+        } else if preset != self.last_preset {
+            self.last_preset = preset;
+            self.reset_preset_fx_state();
+        }
+
+        let mix_start = self.smooth_mix;
+        let mix_end = if target_mix < 0.005 { 0.0 } else { target_mix };
+        self.smooth_mix = mix_end;
+
+        let pitch_start = self.smooth_pitch;
+        let pitch_end = pitch_start + 0.35 * (target_pitch - pitch_start);
+        self.smooth_pitch = if (target_pitch - pitch_end).abs() < 0.01 {
+            target_pitch
+        } else {
+            pitch_end
+        };
+
+        let formant_start = self.smooth_formant;
+        let formant_end = formant_start + 0.35 * (target_formant - formant_start);
+        self.smooth_formant = if (target_formant - formant_end).abs() < 0.005 {
+            target_formant
+        } else {
+            formant_end
+        };
+        self.update_formant_filters(self.smooth_formant);
+
+        let inv_frame = 1.0 / FRAME as f32;
+        let win_f = VC_PITCH_WIN as f32;
+        const CAVE_FB: [f32; 3] = [0.58, 0.55, 0.52];
+        const RADIO_BIAS: f32 = 0.13909245; // 0.14_f32.tanh()
+
+        for (i, sample) in buf.iter_mut().enumerate() {
+            let t = i as f32 * inv_frame;
+            let dry = if sample.is_finite() { *sample } else { 0.0 };
+
+            // 1. Dual-grain Hann-windowed granular pitch shifter
+            self.pitch_write = (self.pitch_write + 1) & VC_PITCH_BUF_MASK;
+            self.pitch_buf[self.pitch_write] = dry;
+
+            let pitch_cur = pitch_start + (self.smooth_pitch - pitch_start) * t;
+            let abs_pitch = pitch_cur.abs();
+            let mut wet = if abs_pitch < 0.02 {
+                dry
+            } else {
+                let ratio = 2.0_f32.powf(pitch_cur / 12.0);
+                let phase_inc = (1.0 - ratio) / win_f;
+                self.pitch_phasor += phase_inc;
+                if self.pitch_phasor >= 1.0 {
+                    self.pitch_phasor -= 1.0;
+                } else if self.pitch_phasor < 0.0 {
+                    self.pitch_phasor += 1.0;
+                }
+                let p0 = self.pitch_phasor;
+                let p1 = if p0 >= 0.5 { p0 - 0.5 } else { p0 + 0.5 };
+                let d0 = 2.0 + p0 * win_f;
+                let d1 = 2.0 + p1 * win_f;
+                let g0 = self.read_pitch_hermite(d0);
+                let g1 = self.read_pitch_hermite(d1);
+                // Complementary Hann weights: w0 + w1 == 1.0 exactly
+                let w0 = 0.5 - 0.5 * (2.0 * PI * p0).cos();
+                let w1 = 1.0 - w0;
+                let grain_out = g0 * w0 + g1 * w1;
+                if abs_pitch < 0.25 {
+                    let blend = (abs_pitch - 0.02) / 0.23;
+                    dry + blend * (grain_out - dry)
+                } else {
+                    grain_out
+                }
+            };
+
+            // 2. 3-band formant filter bank
+            if self.last_formant_coeff.abs() >= 0.01 {
+                wet = self.formant_lo.tick(wet);
+                wet = self.formant_mid.tick(wet);
+                wet = self.formant_hi.tick(wet);
+            }
+
+            // 3. Preset-specific character FX
+            wet = match preset {
+                VoiceChangerPreset::Deep => {
+                    let warm = self.deep_shelf.tick(wet);
+                    (warm * 1.35).tanh() / 1.35
+                }
+                VoiceChangerPreset::High => {
+                    let thin = self.high_lo_cut.tick(wet);
+                    self.high_hi_shelf.tick(thin)
+                }
+                VoiceChangerPreset::Robot => {
+                    self.robot_phase += 140.0 / SR as f32;
+                    if self.robot_phase >= 1.0 {
+                        self.robot_phase -= 1.0;
+                    }
+                    let carrier = (2.0 * PI * self.robot_phase).sin();
+                    let ring = wet * (0.28 + 0.72 * carrier);
+                    let cd = self.robot_comb[self.robot_pos];
+                    self.robot_lp = self.robot_lp * 0.25 + cd * 0.75;
+                    let fb = ring + self.robot_lp * 0.58;
+                    self.robot_comb[self.robot_pos] = if fb.is_finite() {
+                        fb.clamp(-2.0, 2.0)
+                    } else {
+                        0.0
+                    };
+                    self.robot_pos += 1;
+                    if self.robot_pos >= VC_ROBOT_COMB_LEN {
+                        self.robot_pos = 0;
+                    }
+                    (0.55 * ring + 0.45 * cd) * 1.15
+                }
+                VoiceChangerPreset::Radio => {
+                    let bp = self.radio_lpf.tick(self.radio_hpf.tick(wet));
+                    let driven = ((bp * 2.4 + 0.14).tanh() - RADIO_BIAS) * 0.72;
+                    let a = bp.abs();
+                    if a > self.radio_env {
+                        self.radio_env += 0.02 * (a - self.radio_env);
+                    } else {
+                        self.radio_env += 0.0005 * (a - self.radio_env);
+                    }
+                    self.radio_rng = self
+                        .radio_rng
+                        .wrapping_mul(1664525)
+                        .wrapping_add(1013904223);
+                    let white = ((self.radio_rng >> 8) as f32 / 16_777_216.0) * 2.0 - 1.0;
+                    let hiss_gate = ((self.radio_env - 0.006) / 0.025).clamp(0.0, 1.0);
+                    driven + white * (0.0075 * hiss_gate)
+                }
+                VoiceChangerPreset::Cave => {
+                    let mut comb_sum = 0.0f32;
+                    for c in 0..3 {
+                        let pos = self.cave_pos[c];
+                        let delayed = self.cave_combs[c][pos];
+                        self.cave_lp[c] = self.cave_lp[c] * 0.42 + delayed * 0.58;
+                        let fb = wet + self.cave_lp[c] * CAVE_FB[c];
+                        self.cave_combs[c][pos] = if fb.is_finite() {
+                            fb.clamp(-2.0, 2.0)
+                        } else {
+                            0.0
+                        };
+                        let next_pos = pos + 1;
+                        self.cave_pos[c] = if next_pos >= VC_CAVE_COMB_LENS[c] {
+                            0
+                        } else {
+                            next_pos
+                        };
+                        comb_sum += delayed;
+                    }
+                    comb_sum *= 0.36;
+                    let ap_d = self.cave_ap[self.cave_ap_pos];
+                    let ap_in = comb_sum + ap_d * 0.5;
+                    let ap_out = ap_d - ap_in * 0.5;
+                    self.cave_ap[self.cave_ap_pos] = if ap_in.is_finite() {
+                        ap_in.clamp(-2.0, 2.0)
+                    } else {
+                        0.0
+                    };
+                    self.cave_ap_pos += 1;
+                    if self.cave_ap_pos >= VC_CAVE_AP_LEN {
+                        self.cave_ap_pos = 0;
+                    }
+                    0.58 * wet + 0.48 * ap_out
+                }
+                VoiceChangerPreset::Anonymous => {
+                    let scooped = self.anon_scoop.tick(wet);
+                    self.anon_write = (self.anon_write + 1) & VC_CHORUS_BUF_MASK;
+                    self.anon_chorus[self.anon_write] = scooped;
+                    self.anon_lfo += 1.15 / SR as f32;
+                    if self.anon_lfo >= 1.0 {
+                        self.anon_lfo -= 1.0;
+                    }
+                    let d = 720.0 + 105.0 * (2.0 * PI * self.anon_lfo).sin();
+                    let df = d.floor() as usize;
+                    let frac = d - df as f32;
+                    let i0 = (self.anon_write + VC_CHORUS_BUF_LEN - df) & VC_CHORUS_BUF_MASK;
+                    let i1 = (i0 + VC_CHORUS_BUF_LEN - 1) & VC_CHORUS_BUF_MASK;
+                    let chorused =
+                        self.anon_chorus[i0] + frac * (self.anon_chorus[i1] - self.anon_chorus[i0]);
+                    0.68 * scooped + 0.36 * chorused
+                }
+                VoiceChangerPreset::Custom => wet,
+            };
+
+            let m = mix_start + (mix_end - mix_start) * t;
+            let out = dry * (1.0 - m) + wet * m;
+            *sample = if out.is_finite() {
+                out.clamp(-1.5, 1.5)
+            } else {
+                0.0
+            };
+        }
+
+        // Cleanly reset internal delay lines/filters once fade-out to bypass finishes
+        if mix_end < 0.005 {
+            self.reset();
+        }
+    }
+}
+
 /// Pleasant Discord-like mute/unmute tone played softly to headphones only.
 pub struct ChimeSynth {
     samples: Vec<f32>,
@@ -1438,7 +1908,7 @@ impl CubicResampler {
         let mut buf = Vec::with_capacity(FRAME * 4);
         buf.extend_from_slice(&[0.0, 0.0, 0.0]);
         Self {
-            ratio: in_sr as f64 / out_sr.max(1) as f64,
+            ratio: in_sr.max(1) as f64 / out_sr.max(1) as f64,
             pos: 1.0,
             buf,
         }
@@ -1812,5 +2282,107 @@ mod tests {
         }
         assert!(output.iter().all(|s| s.is_finite()));
         assert!(rms_db(&output) < rms_db(&input) - 3.0);
+    }
+
+    #[test]
+    fn voice_changer_presets_are_finite_transparent_at_zero_and_transform_audio() {
+        // 1. Transparent at mix = 0.0
+        let mut vc = VoiceChanger::new();
+        let mut tone = [0.0f32; FRAME];
+        for (i, s) in tone.iter_mut().enumerate() {
+            *s = (2.0 * PI * 220.0 * i as f32 / SR as f32).sin() * 0.35;
+        }
+        let orig = tone;
+        vc.process_in_place(&mut tone, VoiceChangerPreset::Deep, -4.5, -0.35, 0.0);
+        for (a, b) in orig.iter().zip(tone.iter()) {
+            assert!((a - b).abs() < 1e-6, "mix=0.0 must be bit-exact transparent");
+        }
+
+        // 2. All built-in presets produce finite audio and alter the signal
+        for preset in VoiceChangerPreset::BUILTIN {
+            let mut v = VoiceChanger::new();
+            let (pitch, formant) = preset.params();
+            let mut last_diff = 0.0f32;
+            for f in 0..8 {
+                let mut blk = [0.0f32; FRAME];
+                for i in 0..FRAME {
+                    let t = (f * FRAME + i) as f32 / SR as f32;
+                    blk[i] = (2.0 * PI * 220.0 * t).sin() * 0.3
+                        + (2.0 * PI * 880.0 * t).sin() * 0.15;
+                }
+                let raw = blk;
+                v.process_in_place(&mut blk, preset, pitch, formant, 1.0);
+                assert!(
+                    blk.iter().all(|s| s.is_finite()),
+                    "preset {preset:?} produced non-finite samples"
+                );
+                let diff: f32 = blk
+                    .iter()
+                    .zip(raw.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .sum::<f32>()
+                    / FRAME as f32;
+                last_diff = diff;
+            }
+            assert!(
+                last_diff > 0.01,
+                "preset {preset:?} should noticeably transform audio (diff={last_diff})"
+            );
+        }
+
+        // 3. Pitch shift up by +12 semitones roughly doubles zero-crossing rate on a 250 Hz sine
+        let mut vp = VoiceChanger::new();
+        let mut shifted = [0.0f32; FRAME];
+        for f in 0..8 {
+            for i in 0..FRAME {
+                let t = (f * FRAME + i) as f32 / SR as f32;
+                shifted[i] = (2.0 * PI * 250.0 * t).sin() * 0.4;
+            }
+            vp.process_in_place(&mut shifted, VoiceChangerPreset::Custom, 12.0, 0.0, 1.0);
+        }
+        let zc = shifted
+            .windows(2)
+            .filter(|w| (w[0] >= 0.0) != (w[1] >= 0.0))
+            .count();
+        // 250 Hz -> ~5 zero crossings per 10 ms; +12 st (500 Hz) -> ~10 zero crossings per 10 ms
+        assert!(
+            (8..=13).contains(&zc),
+            "expected ~10 zero crossings for +12 st shifted 250 Hz sine, got {zc}"
+        );
+    }
+
+    #[test]
+    fn deesser_resets_shelf_cleanly_after_sibilance_decays() {
+        let mut de = DeEsser::new();
+        let mut sib = [0.0f32; FRAME];
+        for (i, s) in sib.iter_mut().enumerate() {
+            *s = (2.0 * PI * 7200.0 * i as f32 / SR as f32).sin() * 0.35;
+        }
+        for _ in 0..6 {
+            let mut blk = sib;
+            de.process_in_place(&mut blk, 0.85);
+        }
+        assert!(de.last_shelf_db >= 0.08, "de-esser should engage on 7.2 kHz sibilance");
+
+        // Feed silence until envelope decays well below 0.08 dB
+        let mut silence = [0.0f32; FRAME];
+        for _ in 0..60 {
+            silence.fill(0.0);
+            de.process_in_place(&mut silence, 0.85);
+        }
+        assert_eq!(
+            de.last_shelf_db, 0.0,
+            "de-esser must reset last_shelf_db to 0.0 after sibilance decays"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn cubic_resampler_guards_zero_input_sample_rate() {
+        let mut r = CubicResampler::new(0, 48_000);
+        let input = [0.1f32; 64];
+        let mut out = Vec::new();
+        r.process(&input, &mut out);
+        assert!(out.iter().all(|s| s.is_finite()));
     }
 }

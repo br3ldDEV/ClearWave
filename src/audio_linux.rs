@@ -7,11 +7,15 @@ use libpulse_binding::def::BufferAttr;
 use libpulse_binding::mainloop::threaded::Mainloop;
 use libpulse_binding::operation::State as OpState;
 use libpulse_binding::sample::{Format, Spec};
-use libpulse_binding::stream::Direction;
+use libpulse_binding::stream::{
+    Direction, FlagSet as StreamFlagSet, PeekResult, State as StreamState, Stream,
+};
 use libpulse_simple_binding::Simple;
 use ringbuf::traits::*;
-use ringbuf::{HeapProd, HeapRb};
+use ringbuf::{HeapCons, HeapProd, HeapRb};
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, Ordering};
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -633,17 +637,34 @@ impl Drop for PlaybackHandle {
     }
 }
 
-pub type LoopbackHandle = InputHandle;
+pub struct LoopbackHandle {
+    stop_tx: Option<mpsc::SyncSender<()>>,
+    done: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for LoopbackHandle {
+    fn drop(&mut self) {
+        if let Some(tx) = self.stop_tx.take() {
+            let _ = tx.try_send(());
+        }
+        join_bounded(&self.done, self.thread.take(), Duration::from_millis(250));
+    }
+}
 
 pub fn open_input_stream(
     mic_name: &str,
-    mut in_prod: HeapProd<f32>,
     ultra_low: bool,
     _low_latency_buf: bool,
     channel_mode: Arc<AtomicU8>,
     stream_err: Arc<AtomicBool>,
-) -> Result<(InputHandle, u32), String> {
+) -> Result<(InputHandle, HeapCons<f32>, u32), String> {
     let pa_dev = resolve_input_pa_name(mic_name);
+    if !mic_name.is_empty() && pa_dev.is_none() {
+        return Err(format!("Input device not found: '{mic_name}'"));
+    }
+    let rb = HeapRb::<f32>::new(FRAME * 24);
+    let (mut in_prod, in_cons) = rb.split();
     let display = mic_name.to_string();
     let stop = Arc::new(AtomicBool::new(false));
     let done = Arc::new(AtomicBool::new(false));
@@ -757,6 +778,7 @@ pub fn open_input_stream(
                     done,
                     thread: Some(handle),
                 },
+                in_cons,
                 SR,
             ))
         }
@@ -773,6 +795,8 @@ pub fn open_input_stream(
 }
 
 /// Captures system playback loopback (`<sink>.monitor`) as AEC far-end reference on Linux.
+/// Uses the async `libpulse_binding` `Mainloop` + `Context` + `Stream` API so teardown is
+/// non-blocking (<5 ms) even when speakers are completely silent.
 pub fn open_loopback_stream(
     monitor_name: &str,
     mut far_prod: HeapProd<f32>,
@@ -780,9 +804,8 @@ pub fn open_loopback_stream(
     let pa_sink = resolve_output_pa_name(monitor_name)
         .ok_or_else(|| format!("Monitor sink not found for AEC: '{monitor_name}'"))?;
     let monitor_src = format!("{pa_sink}.monitor");
-    let stop = Arc::new(AtomicBool::new(false));
+    let (stop_tx, stop_rx) = mpsc::sync_channel::<()>(1);
     let done = Arc::new(AtomicBool::new(false));
-    let stop_bg = Arc::clone(&stop);
     let done_bg = Arc::clone(&done);
     let (init_tx, init_rx) = mpsc::sync_channel::<Result<(), String>>(1);
 
@@ -790,6 +813,66 @@ pub fn open_loopback_stream(
         .name("clearwave-pa-aec".to_string())
         .spawn(move || {
             let _done_guard = DoneGuard(done_bg);
+
+            let Some(mut mainloop) = Mainloop::new() else {
+                let _ = init_tx.send(Err("Failed to create PulseAudio mainloop for AEC".to_string()));
+                return;
+            };
+            if let Err(e) = mainloop.start() {
+                let _ = init_tx.send(Err(format!("Failed to start AEC mainloop: {e:?}")));
+                return;
+            }
+
+            mainloop.lock();
+            let mut context = match Context::new(&mainloop, "ClearWave-AEC") {
+                Some(c) => c,
+                None => {
+                    mainloop.unlock();
+                    mainloop.stop();
+                    let _ = init_tx.send(Err("Failed to create PulseAudio context for AEC".to_string()));
+                    return;
+                }
+            };
+
+            if let Err(e) = context.connect(None, ContextFlagSet::NOFLAGS, None) {
+                mainloop.unlock();
+                mainloop.stop();
+                let _ = init_tx.send(Err(format!("AEC PulseAudio connection failed: {e:?}")));
+                return;
+            }
+
+            let ctx_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    context.disconnect();
+                    mainloop.unlock();
+                    mainloop.stop();
+                    return;
+                }
+                match context.get_state() {
+                    ContextState::Ready => break,
+                    ContextState::Failed | ContextState::Terminated => {
+                        context.disconnect();
+                        mainloop.unlock();
+                        mainloop.stop();
+                        let _ = init_tx.send(Err("PulseAudio server unavailable for AEC".to_string()));
+                        return;
+                    }
+                    _ => {
+                        if Instant::now() >= ctx_deadline {
+                            context.disconnect();
+                            mainloop.unlock();
+                            mainloop.stop();
+                            let _ = init_tx.send(Err("Timed out connecting AEC context".to_string()));
+                            return;
+                        }
+                        mainloop.unlock();
+                        thread::sleep(Duration::from_millis(5));
+                        mainloop.lock();
+                    }
+                }
+            }
+
             let spec = Spec {
                 format: Format::FLOAT32NE,
                 channels: 1,
@@ -803,55 +886,135 @@ pub fn open_loopback_stream(
                 minreq: u32::MAX,
                 fragsize: frame_bytes,
             };
-            let simple = match Simple::new(
-                None,
-                "ClearWave",
-                Direction::Record,
-                Some(&monitor_src),
-                "AEC Reference Loopback",
-                &spec,
-                None,
-                Some(&attr),
-            ) {
-                Ok(s) => {
-                    let _ = init_tx.send(Ok(()));
-                    s
-                }
-                Err(e) => {
-                    let _ = init_tx.send(Err(format!("Failed to open AEC loopback: {e}")));
+
+            let stream = match Stream::new(&mut context, "AEC Reference Loopback", &spec, None) {
+                Some(s) => Rc::new(RefCell::new(s)),
+                None => {
+                    context.disconnect();
+                    mainloop.unlock();
+                    mainloop.stop();
+                    let _ = init_tx.send(Err("Failed to create AEC loopback stream".to_string()));
                     return;
                 }
             };
-            let mut raw_bytes = vec![0u8; FRAME * 4];
-            let mut samples = [0.0f32; FRAME];
-            while !stop_bg.load(Ordering::Relaxed) {
-                if simple.read(&mut raw_bytes).is_err() {
-                    break;
-                }
-                for (i, chunk) in raw_bytes.chunks_exact(4).enumerate() {
-                    samples[i] = f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-                }
-                let _ = far_prod.push_slice(&samples);
+
+            {
+                let stream_cb = Rc::clone(&stream);
+                let mut samples = Vec::<f32>::with_capacity(FRAME * 2);
+                stream.borrow_mut().set_read_callback(Some(Box::new(move |_nbytes| {
+                    if let Ok(mut st) = stream_cb.try_borrow_mut() {
+                        loop {
+                            let should_discard = match st.peek() {
+                                Ok(PeekResult::Data(bytes)) => {
+                                    samples.clear();
+                                    for chunk in bytes.chunks_exact(4) {
+                                        samples.push(f32::from_ne_bytes([
+                                            chunk[0], chunk[1], chunk[2], chunk[3],
+                                        ]));
+                                    }
+                                    let _ = far_prod.push_slice(&samples);
+                                    true
+                                }
+                                Ok(PeekResult::Hole(_)) => true,
+                                Ok(PeekResult::Empty) | Err(_) => false,
+                            };
+                            if !should_discard || st.discard().is_err() {
+                                break;
+                            }
+                        }
+                    }
+                })));
             }
+
+            if let Err(e) = stream.borrow_mut().connect_record(
+                Some(&monitor_src),
+                Some(&attr),
+                StreamFlagSet::ADJUST_LATENCY,
+            ) {
+                stream.borrow_mut().set_read_callback(None);
+                drop(stream);
+                context.disconnect();
+                mainloop.unlock();
+                mainloop.stop();
+                let _ = init_tx.send(Err(format!("Failed to open AEC loopback: {e:?}")));
+                return;
+            }
+
+            let st_deadline = Instant::now() + Duration::from_secs(2);
+            loop {
+                if stop_rx.try_recv().is_ok() {
+                    stream.borrow_mut().set_read_callback(None);
+                    let _ = stream.borrow_mut().disconnect();
+                    drop(stream);
+                    context.disconnect();
+                    mainloop.unlock();
+                    mainloop.stop();
+                    return;
+                }
+                match stream.borrow().get_state() {
+                    StreamState::Ready => break,
+                    StreamState::Failed | StreamState::Terminated => {
+                        stream.borrow_mut().set_read_callback(None);
+                        let _ = stream.borrow_mut().disconnect();
+                        drop(stream);
+                        context.disconnect();
+                        mainloop.unlock();
+                        mainloop.stop();
+                        let _ = init_tx.send(Err("AEC loopback stream failed to connect".to_string()));
+                        return;
+                    }
+                    _ => {
+                        if Instant::now() >= st_deadline {
+                            stream.borrow_mut().set_read_callback(None);
+                            let _ = stream.borrow_mut().disconnect();
+                            drop(stream);
+                            context.disconnect();
+                            mainloop.unlock();
+                            mainloop.stop();
+                            let _ = init_tx.send(Err("Timed out waiting for AEC loopback stream".to_string()));
+                            return;
+                        }
+                        mainloop.unlock();
+                        thread::sleep(Duration::from_millis(5));
+                        mainloop.lock();
+                    }
+                }
+            }
+
+            let _ = init_tx.send(Ok(()));
+            mainloop.unlock();
+
+            // Sleep with 0% CPU until LoopbackHandle is dropped
+            let _ = stop_rx.recv();
+
+            // Instant non-blocking teardown (<5 ms even if monitor source is silent)
+            mainloop.lock();
+            stream.borrow_mut().set_read_callback(None);
+            let _ = stream.borrow_mut().disconnect();
+            drop(stream);
+            context.disconnect();
+            mainloop.unlock();
+            mainloop.stop();
         })
         .map_err(|e| format!("Failed to spawn AEC loopback thread: {e}"))?;
 
     match init_rx.recv_timeout(Duration::from_secs(2)) {
         Ok(Ok(())) => {
             logger::info("AUDIO", format!("AEC reference loopback opened: '{monitor_name}'"));
-            Ok(InputHandle {
-                stop,
+            Ok(LoopbackHandle {
+                stop_tx: Some(stop_tx),
                 done,
                 thread: Some(handle),
             })
         }
         Ok(Err(e)) => {
-            stop.store(true, Ordering::SeqCst);
-            let _ = handle.join();
+            let _ = stop_tx.try_send(());
+            join_bounded(&done, Some(handle), Duration::from_millis(250));
             Err(e)
         }
         Err(_) => {
-            stop.store(true, Ordering::SeqCst);
+            let _ = stop_tx.try_send(());
+            join_bounded(&done, Some(handle), Duration::from_millis(250));
             Err("Timed out opening Linux AEC loopback stream".to_string())
         }
     }

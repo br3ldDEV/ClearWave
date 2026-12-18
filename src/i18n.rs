@@ -143,6 +143,20 @@ pub struct Text {
     pub wizard_finish: &'static str,
     pub wizard_skip: &'static str,
     pub nr_meter_lbl: &'static str,
+    // ── v1.4.0 strings ──
+    pub voice_changer_section: &'static str,
+    pub voice_changer_label: &'static str,
+    pub vc_pitch: &'static str,
+    pub vc_formant: &'static str,
+    pub vc_mix: &'static str,
+    pub hotkey_vc_lbl: &'static str,
+    pub custom_titlebar_lbl: &'static str,
+    pub pin_window_tip: &'static str,
+    pub minimize_tip: &'static str,
+    pub maximize_tip: &'static str,
+    pub close_tip: &'static str,
+    pub mascot_mute_tip: &'static str,
+    pub ptm_muted_badge: &'static str,
 }
 
 pub const RU: Text = Text {
@@ -296,6 +310,19 @@ pub const RU: Text = Text {
     wizard_finish: "Готово",
     wizard_skip: "Пропустить",
     nr_meter_lbl: "NR",
+    voice_changer_section: "Изменение голоса (Voice Changer)",
+    voice_changer_label: "Voice Changer",
+    vc_pitch: "Высота (Pitch)",
+    vc_formant: "Тембр (Formant)",
+    vc_mix: "Подмешивание (Mix)",
+    hotkey_vc_lbl: "Voice Changer (Вкл/Выкл)",
+    custom_titlebar_lbl: "Кастомная шапка",
+    pin_window_tip: "Поверх всех окон",
+    minimize_tip: "Свернуть",
+    maximize_tip: "Развернуть / Восстановить",
+    close_tip: "Закрыть",
+    mascot_mute_tip: "Нажмите, чтобы заглушить / включить микрофон",
+    ptm_muted_badge: "PTM ЗАГЛУШЕН",
 };
 
 pub const EN: Text = Text {
@@ -446,6 +473,19 @@ pub const EN: Text = Text {
     wizard_finish: "Finish",
     wizard_skip: "Skip",
     nr_meter_lbl: "NR",
+    voice_changer_section: "Voice Changer",
+    voice_changer_label: "Voice Changer",
+    vc_pitch: "Pitch",
+    vc_formant: "Formant",
+    vc_mix: "Mix",
+    hotkey_vc_lbl: "Voice Changer Toggle",
+    custom_titlebar_lbl: "Custom titlebar",
+    pin_window_tip: "Always on top",
+    minimize_tip: "Minimize",
+    maximize_tip: "Maximize / Restore",
+    close_tip: "Close",
+    mascot_mute_tip: "Click to toggle microphone mute",
+    ptm_muted_badge: "PTM MUTED",
 };
 
 pub fn text(lang: Lang) -> &'static Text {

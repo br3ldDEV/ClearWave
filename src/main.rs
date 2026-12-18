@@ -21,14 +21,15 @@ fn main() -> eframe::Result<()> {
     let args: Vec<String> = std::env::args().collect();
 
     if args.iter().any(|a| a == "--selftest") {
+        let log_path = std::env::temp_dir().join("clearwave-selftest.log");
         match audio::run_selftest() {
             Ok(msg) => {
-                let _ = std::fs::write("selftest.log", &msg);
+                let _ = std::fs::write(&log_path, &msg);
                 println!("{msg}");
                 std::process::exit(0);
             }
             Err(err) => {
-                let _ = std::fs::write("selftest.log", &err);
+                let _ = std::fs::write(&log_path, &err);
                 eprintln!("SELFTEST FAILED: {err}");
                 std::process::exit(1);
             }
@@ -60,6 +61,8 @@ fn main() -> eframe::Result<()> {
     audio::init_platform_audio();
 
     let start_in_tray = args.iter().any(|a| a == "--tray");
+    let initial_cfg = config::AppConfig::load();
+    let use_custom_titlebar = initial_cfg.ui.custom_titlebar && !platform::is_wayland();
     let icon_rgba = icon::generate_rgba(64, None);
     let icon_data = egui::IconData {
         rgba: icon_rgba,
@@ -72,6 +75,8 @@ fn main() -> eframe::Result<()> {
         .with_app_id("io.github.clearwave.ClearWave")
         .with_inner_size([440.0, 640.0])
         .with_min_inner_size([400.0, 520.0])
+        .with_decorations(!use_custom_titlebar)
+        .with_transparent(false)
         .with_icon(Arc::new(icon_data));
     // Avoid stealing focus when launched with `--tray` (eframe 0.31 briefly calls
     // set_visible(true) after frame 1 before applying ViewportCommand::Visible(false)).
